@@ -13,7 +13,9 @@
 // element, all at the same address, and the register is otherwise only read
 // one element at a time. A write may replace part of the element only: a
 // memory with column write enables, coded as one conditional write per column,
-// becomes a memory with a write mask.
+// becomes a memory with a write mask. The columns may also be selected inside
+// the element: an element read, merged with the new data column by column
+// under each column's enable, and written back is the same masked write.
 //
 // The memory starts out as the register does: a register preset that sets
 // every element to the same value becomes the preset of the memory, and the
@@ -78,6 +80,18 @@ struct BitSource {
 };
 using BitSources = SmallVector<BitSource>;
 
+/// One conditional write of part of an element, relative to the element as
+/// the writes before it left it: the bits that come from that element (`Old`)
+/// are the ones it does not replace.
+struct PartialWrite {
+  Condition cond;
+  BitSources bits;
+
+  bool operator==(const PartialWrite &other) const {
+    return cond == other.cond && bits == other.bits;
+  }
+};
+
 /// The analysis of one register array.
 class MemoryAnalysis {
 public:
@@ -99,6 +113,12 @@ private:
   /// Where the bits of a value written by `write` come from.
   FailureOr<ArrayRef<BitSource>> getBitSources(Value value,
                                                hw::ArrayInjectOp inject);
+  /// The partial writes that make up `value`, a version of the element
+  /// written by `inject`.
+  FailureOr<ArrayRef<PartialWrite>> peelElement(Value value,
+                                                hw::ArrayInjectOp inject);
+  /// Whether `value` is the element `inject` writes as the array holds it.
+  bool isElementRead(Value value, hw::ArrayInjectOp inject);
   /// Whether `value` is computed from the array.
   bool dependsOnArray(Value value);
   Value materialize(ImplicitLocOpBuilder &builder, const Condition &cond);
@@ -148,6 +168,10 @@ private:
 
   DenseMap<Value, SmallVector<ElementWrite>> peeled;
   DenseMap<Value, BitSources> sources;
+  /// For `getBitSources`: the version of the element whose bits are `Old`,
+  /// and the value the write stores, whose `Old` bits must stay in place.
+  Value oldVersion, writtenValue;
+  DenseMap<Value, SmallVector<PartialWrite>> peeledElements;
   DenseMap<Value, bool> dependsCache;
   SmallPtrSet<Value, 8> versions;
 };
@@ -238,10 +262,14 @@ MemoryAnalysis::getBitSources(Value value, hw::ArrayInjectOp inject) {
   if (matchPattern(value, mlir::m_ConstantInt(&constant))) {
     for (unsigned i = 0; i < bits; ++i)
       result.push_back({BitSource::Const, {}, constant[i]});
+  } else if (value == oldVersion && !isa_and_nonnull<hw::ArrayGetOp>(op)) {
+    // The element as the partial writes before this one left it.
+    for (unsigned i = 0; i < bits; ++i)
+      result.push_back({BitSource::Old, {}, i});
   } else if (auto get = dyn_cast_or_null<hw::ArrayGetOp>(op);
              get && dependsOnArray(value)) {
     // The element as the previous writes left it.
-    if (get.getInput() != inject.getInput() || get.getIndex() != writeAddr) {
+    if (!isElementRead(value, inject) || value != oldVersion) {
       LLVM_DEBUG(llvm::dbgs() << "  Read of another element: " << get << "\n");
       return failure();
     }
@@ -310,10 +338,105 @@ MemoryAnalysis::getBitSources(Value value, hw::ArrayInjectOp inject) {
 
   // A bit of the element may only stay in place.
   for (auto [i, source] : llvm::enumerate(result))
-    if (source.kind == BitSource::Old && value == inject.getElement() &&
+    if (source.kind == BitSource::Old && value == writtenValue &&
         source.bit != i)
       return failure();
   return ArrayRef<BitSource>(sources[value] = std::move(result));
+}
+
+bool MemoryAnalysis::isElementRead(Value value, hw::ArrayInjectOp inject) {
+  auto get = value.getDefiningOp<hw::ArrayGetOp>();
+  return get && get.getInput() == inject.getInput() &&
+         get.getIndex() == writeAddr;
+}
+
+FailureOr<ArrayRef<PartialWrite>>
+MemoryAnalysis::peelElement(Value value, hw::ArrayInjectOp inject) {
+  if (auto it = peeledElements.find(value); it != peeledElements.end())
+    return ArrayRef<PartialWrite>(it->second);
+
+  SmallVector<PartialWrite> result;
+  auto mux = value.getDefiningOp<comb::MuxOp>();
+  if (isElementRead(value, inject)) {
+    // The element as the array holds it: no partial writes yet.
+    elementReads.insert(value.getDefiningOp());
+  } else if (mux && isa<IntegerType>(value.getType()) &&
+             dependsOnArray(value)) {
+    // Each arm extends the partial writes of the other's common prefix; the
+    // rest of each arm happens under its side of the condition, as in
+    // `peelWrites`.
+    if (dependsOnArray(mux.getCond())) {
+      LLVM_DEBUG(llvm::dbgs() << "  Column enable reads the array\n");
+      return failure();
+    }
+    elementOps.insert(mux);
+    auto onTrue = peelElement(mux.getTrueValue(), inject);
+    if (failed(onTrue))
+      return failure();
+    SmallVector<PartialWrite> trueWrites(onTrue->begin(), onTrue->end());
+    auto onFalse = peelElement(mux.getFalseValue(), inject);
+    if (failed(onFalse))
+      return failure();
+    unsigned common = 0;
+    while (common < trueWrites.size() && common < onFalse->size() &&
+           trueWrites[common] == (*onFalse)[common])
+      ++common;
+    result.append(trueWrites.begin(), trueWrites.begin() + common);
+    for (auto write : ArrayRef(trueWrites).drop_front(common)) {
+      write.cond.push_back({mux.getCond(), true});
+      result.push_back(write);
+    }
+    for (auto write : onFalse->drop_front(common)) {
+      write.cond.push_back({mux.getCond(), false});
+      result.push_back(write);
+    }
+  } else {
+    // One write, assembled from a single earlier version of the element (the
+    // element read, or a selection between versions) and from values
+    // independent of the array.
+    SmallVector<Value> earlier;
+    SmallPtrSet<Value, 16> seen;
+    SmallVector<Value> worklist{value};
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      if (!seen.insert(v).second || !dependsOnArray(v) ||
+          !isa<IntegerType>(v.getType()))
+        continue;
+      auto *op = v.getDefiningOp();
+      if (!op)
+        continue;
+      if (v != value && (isElementRead(v, inject) || isa<comb::MuxOp>(op))) {
+        earlier.push_back(v);
+        continue;
+      }
+      if (isa<hw::ArrayGetOp>(op))
+        continue;
+      llvm::append_range(worklist, op->getOperands());
+    }
+    if (earlier.size() > 1) {
+      LLVM_DEBUG(llvm::dbgs() << "  " << value
+                              << " merges two versions of the element\n");
+      return failure();
+    }
+    if (!earlier.empty()) {
+      auto prefix = peelElement(earlier.front(), inject);
+      if (failed(prefix))
+        return failure();
+      result.append(prefix->begin(), prefix->end());
+    }
+    sources.clear();
+    oldVersion = earlier.empty() ? Value() : earlier.front();
+    writtenValue = value;
+    auto bits = getBitSources(value, inject);
+    if (failed(bits))
+      return failure();
+    // A write that keeps every bit writes nothing.
+    if (llvm::any_of(*bits, [](const BitSource &bit) {
+          return bit.kind != BitSource::Old;
+        }))
+      result.push_back({{}, BitSources(bits->begin(), bits->end())});
+  }
+  return ArrayRef<PartialWrite>(peeledElements[value] = std::move(result));
 }
 
 bool MemoryAnalysis::analyze() {
@@ -345,6 +468,7 @@ bool MemoryAnalysis::analyze() {
   writes.assign(peeledWrites->begin(), peeledWrites->end());
 
   writeAddr = writes.front().inject.getIndex();
+  SmallVector<ElementWrite> partialWrites;
   for (auto &write : writes) {
     if (write.inject.getIndex() != writeAddr) {
       LLVM_DEBUG(llvm::dbgs() << "  Writes to more than one address\n");
@@ -361,14 +485,25 @@ bool MemoryAnalysis::analyze() {
     auto element = write.inject.getElement();
     if (!isa<IntegerType>(element.getType()))
       return false;
-    sources.clear();
-    auto bits = getBitSources(element, write.inject);
-    if (failed(bits)) {
+    // The element may itself be a chain of partial writes, one per column.
+    peeledElements.clear();
+    auto parts = peelElement(element, write.inject);
+    if (failed(parts)) {
       LLVM_DEBUG(llvm::dbgs()
                  << "  Cannot follow the bits of " << element << "\n");
       return false;
     }
-    writeBits.emplace_back(bits->begin(), bits->end());
+    for (auto &part : *parts) {
+      ElementWrite partial{write.inject, write.cond};
+      partial.cond.append(part.cond.begin(), part.cond.end());
+      partialWrites.push_back(std::move(partial));
+      writeBits.push_back(part.bits);
+    }
+  }
+  writes = std::move(partialWrites);
+  if (writes.empty()) {
+    LLVM_DEBUG(llvm::dbgs() << "  No write changes the array\n");
+    return false;
   }
 
   // Every other use of the register must be a read of one element. A read of

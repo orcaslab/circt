@@ -313,3 +313,72 @@ hw.module @read_in_process_block_arg(in %clk : !seq.clock, in %we : i1, in %wadd
   }
   hw.output %read : i8
 }
+
+// Column write enables applied inside the element: the element is read, each
+// column merged in under its enable, and the result written back.
+// CHECK-LABEL: hw.module @element_column_merge
+// CHECK: %mem = seq.firmem 1, 1, old, undefined : <4 x 16, mask 2>
+// CHECK: [[RDATA:%.+]] = seq.firmem.read_port %mem[%addr], clock %{{.+}} enable %re
+// CHECK-DAG: [[M0:%.+]] = comb.and %we, %en0 : i1
+// CHECK-DAG: [[M1:%.+]] = comb.and %we, %en1 : i1
+// CHECK-DAG: [[EN:%.+]] = comb.or [[M0]], [[M1]] : i1
+// CHECK-DAG: [[LO:%.+]] = comb.extract %wdata from 0 : (i16) -> i8
+// CHECK-DAG: [[HI:%.+]] = comb.extract %wdata from 8 : (i16) -> i8
+// CHECK-DAG: [[DATA:%.+]] = comb.concat [[HI]], [[LO]] : i8, i8
+// CHECK-DAG: [[MASK:%.+]] = comb.concat [[M1]], [[M0]] : i1, i1
+// CHECK: seq.firmem.write_port %mem[%addr] = [[DATA]], clock %{{.+}} enable [[EN]] mask [[MASK]]
+// CHECK-NOT: seq.firreg
+// CHECK: hw.output [[RDATA]] : i16
+hw.module @element_column_merge(in %clk : i1, in %addr : i2, in %re : i1, in %we : i1, in %en0 : i1, in %en1 : i1, in %wdata : i16, out out : i16) {
+  %clock = seq.to_clock %clk
+  %c0_i8 = hw.constant 0 : i8
+  %c-256_i16 = hw.constant -256 : i16
+  %old = hw.array_get %mem[%addr] : !hw.array<4xi16>, i2
+  %hold = comb.mux %re, %old, %rdata_r : i16
+  %rdata_r = seq.firreg %hold clock %clock : i16
+  // Column 0, masked in.
+  %lo = comb.extract %wdata from 0 : (i16) -> i8
+  %lo16 = comb.concat %c0_i8, %lo : i8, i8
+  %keep0 = comb.and %old, %c-256_i16 : i16
+  %merged0 = comb.or %keep0, %lo16 : i16
+  %e0 = comb.mux %en0, %merged0, %old : i16
+  // Column 1, spliced in.
+  %hi = comb.extract %wdata from 8 : (i16) -> i8
+  %keep1 = comb.extract %e0 from 0 : (i16) -> i8
+  %merged1 = comb.concat %hi, %keep1 : i8, i8
+  %e1 = comb.mux %en1, %merged1, %e0 : i16
+  %write = hw.array_inject %mem[%addr], %e1 : !hw.array<4xi16>, i2
+  %next = comb.mux %we, %write, %mem : !hw.array<4xi16>
+  %mem = seq.firreg %next clock %clock : !hw.array<4xi16>
+  hw.output %rdata_r : i16
+}
+
+// A column enable that reads the array is not a write enable.
+// CHECK-LABEL: hw.module @element_column_enable_reads_array
+// CHECK: seq.firreg {{.+}} : !hw.array<4xi16>
+// CHECK-NOT: seq.firmem
+hw.module @element_column_enable_reads_array(in %clk : i1, in %addr : i2, in %wdata : i16, out out : i16) {
+  %clock = seq.to_clock %clk
+  %old = hw.array_get %mem[%addr] : !hw.array<4xi16>, i2
+  %bit = comb.extract %old from 15 : (i16) -> i1
+  %e = comb.mux %bit, %wdata, %old : i16
+  %next = hw.array_inject %mem[%addr], %e : !hw.array<4xi16>, i2
+  %mem = seq.firreg %next clock %clock : !hw.array<4xi16>
+  hw.output %old : i16
+}
+
+// An element assembled from two versions of itself moves bits between them.
+// CHECK-LABEL: hw.module @element_two_versions
+// CHECK: seq.firreg {{.+}} : !hw.array<4xi16>
+// CHECK-NOT: seq.firmem
+hw.module @element_two_versions(in %clk : i1, in %addr : i2, in %en : i1, in %wdata : i16, out out : i16) {
+  %clock = seq.to_clock %clk
+  %old = hw.array_get %mem[%addr] : !hw.array<4xi16>, i2
+  %e0 = comb.mux %en, %wdata, %old : i16
+  %a = comb.extract %old from 8 : (i16) -> i8
+  %b = comb.extract %e0 from 0 : (i16) -> i8
+  %e1 = comb.concat %a, %b : i8, i8
+  %next = hw.array_inject %mem[%addr], %e1 : !hw.array<4xi16>, i2
+  %mem = seq.firreg %next clock %clock : !hw.array<4xi16>
+  hw.output %old : i16
+}
