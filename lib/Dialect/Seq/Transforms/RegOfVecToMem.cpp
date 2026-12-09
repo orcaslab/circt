@@ -414,8 +414,8 @@ MemoryAnalysis::peelElement(Value value, hw::ArrayInjectOp inject) {
       llvm::append_range(worklist, op->getOperands());
     }
     if (earlier.size() > 1) {
-      LLVM_DEBUG(llvm::dbgs() << "  " << value
-                              << " merges two versions of the element\n");
+      LLVM_DEBUG(llvm::dbgs()
+                 << "  " << value << " merges two versions of the element\n");
       return failure();
     }
     if (!earlier.empty()) {
