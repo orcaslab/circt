@@ -105,7 +105,11 @@ hw.module @ReadsAfterUpdate(in %clock: !seq.clock, in %a: i42, out b: i42) {
 
 // CHECK-LABEL: arc.model @ClockDivBy4
 hw.module @ClockDivBy4(in %clock: !seq.clock, out z: !seq.clock) {
+  // The previous value of a clock port is named after the port; that of a
+  // derived clock is not.
+  // CHECK: arc.alloc_state %arg0 {name = "clock$prev"} : (!arc.storage) -> !arc.state<i1>
   // CHECK: [[Q0:%.+]] = arc.alloc_state %arg0 {name = "q0"}
+  // CHECK: arc.alloc_state %arg0 : (!arc.storage) -> !arc.state<i1>
   // CHECK: [[Q1:%.+]] = arc.alloc_state %arg0 {name = "q1"}
   // CHECK: [[TMP1:%.+]] = arc.state_read %in_clock
   // CHECK: [[TMP2:%.+]] = seq.from_clock [[TMP1]]

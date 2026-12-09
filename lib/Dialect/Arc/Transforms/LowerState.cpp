@@ -195,7 +195,7 @@ struct ModuleLowering {
   LogicalResult run();
   LogicalResult lowerOp(Operation *op);
   Value getAllocatedState(OpResult result);
-  Value detectPosedge(Value clock);
+  Value detectPosedge(Value clock, Value unloweredClock = {});
   OpBuilder &getBuilder(Phase phase);
   Value requireLoweredValue(Value value, Phase phase, Location useLoc);
 };
@@ -381,7 +381,7 @@ Value ModuleLowering::getAllocatedState(OpResult result) {
 
 /// Allocate the necessary storage, reads, writes, and comparisons to detect a
 /// rising edge on a clock value.
-Value ModuleLowering::detectPosedge(Value clock) {
+Value ModuleLowering::detectPosedge(Value clock, Value unloweredClock) {
   auto loc = clock.getLoc();
   if (isa<seq::ClockType>(clock.getType()))
     clock = seq::FromClockOp::create(builder, loc, clock);
@@ -389,6 +389,17 @@ Value ModuleLowering::detectPosedge(Value clock) {
   // Allocate storage to store the previous clock value.
   auto oldStorage = AllocStateOp::create(
       allocBuilder, loc, StateType::get(builder.getI1Type()), storageArg);
+
+  // If the clock is a port of the module, name the storage after it
+  // (`<port>$prev`), such that it shows up in the state file. A driver that
+  // owns the clock can then set the previous value directly and evaluate the
+  // model once per cycle, rather than once with the clock low and once high.
+  if (auto arg = dyn_cast_or_null<BlockArgument>(unloweredClock))
+    if (arg.getOwner() == moduleOp.getBodyBlock())
+      oldStorage->setAttr(
+          "name",
+          builder.getStringAttr(
+              moduleOp.getArgName(arg.getArgNumber()).getValue() + "$prev"));
 
   // Read the old clock value from storage and write the new clock value to
   // storage.
@@ -1427,7 +1438,7 @@ scf::IfOp OpLowering::createIfClockOp(Value clock) {
     auto loweredClock = lowerValue(clock, Phase::New);
     if (!loweredClock)
       return {};
-    posedge = module.detectPosedge(loweredClock);
+    posedge = module.detectPosedge(loweredClock, clock);
   }
   return createOrReuseIf(module.builder, posedge, false);
 }
