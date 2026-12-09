@@ -204,19 +204,43 @@ LogicalResult DPIFuncOp::verify() {
       if (!isa<LLVM::LLVMPointerType>(arg.type))
         return emitOpError("'ref' arguments must use !llvm.ptr type");
     }
+    // IEEE 1800-2017 §35.5.2: only a nonvoid function with no output or inout
+    // arguments can be pure.
+    if (getPure() &&
+        (arg.dir == DPIDirection::Output || arg.dir == DPIDirection::InOut))
+      return emitOpError("a pure function cannot have 'out' or 'inout' "
+                         "arguments");
   }
+  if (getPure() && !dpiType.getReturnArgument())
+    return emitOpError("a pure function must return a value");
 
   return success();
 }
 
+void sim::DPICallOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  // A pure call has none. Any other call may read and write anything: it is
+  // foreign code, and a clocked call also holds its results as state.
+  if (getPure() && !getClock() && !getEnable())
+    return;
+  effects.emplace_back(MemoryEffects::Read::get());
+  effects.emplace_back(MemoryEffects::Write::get());
+}
+
 LogicalResult
 sim::DPICallOp::verifySymbolUses(SymbolTableCollection &symbolTable) {
+  if (getPure() && (getClock() || getEnable()))
+    return emitError("a pure call has no clock and no enable");
   auto *referencedOp =
       symbolTable.lookupNearestSymbolFrom(*this, getCalleeAttr());
   if (!referencedOp)
     return emitError("cannot find function declaration '")
            << getCallee() << "'";
   if (auto dpiFunc = dyn_cast<sim::DPIFuncOp>(referencedOp)) {
+    if (getPure() && !dpiFunc.getPure())
+      return emitError("a pure call of '")
+             << getCallee() << "', which is not a pure function";
     auto expectedFuncType = cast<FunctionType>(dpiFunc.getFunctionType());
     auto expectedInputs = expectedFuncType.getInputs();
     auto expectedResults = expectedFuncType.getResults();

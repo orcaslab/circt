@@ -8,6 +8,10 @@ moore.func.dpi private @dpi_add(in %a : !moore.i32, in %b : !moore.i32, return r
 
 // CHECK: sim.func.dpi private @dpi_add(in %a : i32, in %b : i32, return return : i32)
 
+moore.func.dpi private @dpi_pure(in %a : !moore.i32, return return : !moore.i32) attributes {pure}
+
+// CHECK: sim.func.dpi private @dpi_pure(in %a : i32, return return : i32) attributes {pure}
+
 moore.func.dpi private @dpi_out(in %val : !moore.i32, out dst : !moore.i32)
 
 // CHECK: sim.func.dpi private @dpi_out(in %val : i32, out dst : i32)

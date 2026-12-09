@@ -2494,6 +2494,7 @@ struct DPIFuncOpConversion : public OpConversionPattern<moore::DPIFuncOp> {
     auto simFunc = sim::DPIFuncOp::create(
         rewriter, op.getLoc(), op.getSymNameAttr(), coreDPIFuncType,
         op.getArgumentLocsAttr(), op.getVerilogNameAttr());
+    simFunc.setPure(op.getPure());
     SymbolTable::setSymbolVisibility(simFunc,
                                      SymbolTable::getSymbolVisibility(op));
     rewriter.eraseOp(op);

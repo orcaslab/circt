@@ -216,3 +216,13 @@ func.func @variant_type_roundtrip(
 ) {
   return
 }
+
+// A pure DPI function (IEEE 1800-2017 §35.5.2) and a pure call of it.
+// CHECK: sim.func.dpi @pure_dpi(in %a : i32, return return : i32) attributes {pure}
+sim.func.dpi @pure_dpi(in %a : i32, return return : i32) attributes {pure}
+// CHECK-LABEL: hw.module @PureDPICall
+hw.module @PureDPICall(in %a : i32, out b : i32) {
+  // CHECK: sim.func.dpi.call @pure_dpi(%a) {pure} : (i32) -> i32
+  %0 = sim.func.dpi.call @pure_dpi(%a) {pure} : (i32) -> i32
+  hw.output %0 : i32
+}

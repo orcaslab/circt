@@ -550,6 +550,19 @@ LogicalResult OpLowering::lower(sim::DPICallOp op) {
     if (op.getEnable())
       return op.emitOpError() << "without clock cannot have an enable";
 
+    // A pure call stays a DPI call, free of memory effects, so that it is
+    // only computed where its result is used (it may sink into the `scf.if`
+    // of a clock edge or enable that uses it).
+    if (op.getPure()) {
+      IRMapping mapping;
+      mapping.map(op.getInputs(), inputs);
+      auto *clonedOp = module.getBuilder(phase).clone(*op, mapping);
+      for (auto [oldResult, newResult] :
+           llvm::zip(op.getResults(), clonedOp->getResults()))
+        module.loweredValues[{oldResult, phase}] = newResult;
+      return success();
+    }
+
     // Lower the op to a regular function call.
     auto callOp =
         func::CallOp::create(module.getBuilder(phase), op.getLoc(),

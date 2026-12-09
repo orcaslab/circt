@@ -76,6 +76,12 @@ def DPIFuncOp : SimOp<"func.dpi",
     - `inout`  — call operand and result, passed by pointer in the C ABI.
     - `return` — call result (last), the actual C return value.
     - `ref`    — call operand (pass-through pointer, e.g. open-array ABI).
+
+    The `pure` attribute marks a function imported as `pure` (IEEE 1800-2017
+    §35.5.2): its result depends only on its inputs and a call has no side
+    effects, so a call whose result is unused may be removed, and calls may
+    be moved and merged. A pure function returns a value and has no `out` or
+    `inout` arguments.
   }];
 
   let arguments = (ins
@@ -83,7 +89,8 @@ def DPIFuncOp : SimOp<"func.dpi",
     OptionalAttr<StrAttr>:$sym_visibility,
     TypeAttrOf<DPIFunctionType>:$dpi_function_type,
     OptionalAttr<LocationArrayAttr>:$argument_locs,
-    OptionalAttr<StrAttr>:$verilogName
+    OptionalAttr<StrAttr>:$verilogName,
+    UnitAttr:$pure
   );
   let regions = (region AnyRegion:$body);
 
@@ -142,7 +149,8 @@ def DPIFuncOp : SimOp<"func.dpi",
 
 def DPICallOp : SimOp<"func.dpi.call",
      [CallOpInterface, AttrSizedOperandSegments,
-      DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
+      DeclareOpInterfaceMethods<SymbolUserOpInterface>,
+      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "A call option for DPI function with an optional clock and enable";
   let description = [{
     `sim.func.dpi.call` represents SystemVerilog DPI function call. There are two
@@ -159,12 +167,19 @@ def DPICallOp : SimOp<"func.dpi.call",
 
     For clocked calls, a low enable means that its register state transfer function is
     not called. Hence their values will not be modify in that clock.
+
+    The `pure` attribute marks an unclocked call without enable of a pure
+    function (the callee's `pure`, see `sim.func.dpi`): the call has no
+    memory effects, so it may be removed when unused, moved, or merged with
+    an identical call. A call to a `sim.func.dpi` may only be `pure` if its
+    callee is.
   }];
 
   let arguments = (ins FlatSymbolRefAttr:$callee,
                       Optional<ClockType>:$clock,
                       Optional<I1>:$enable,
-                      Variadic<AnyType>:$inputs);
+                      Variadic<AnyType>:$inputs,
+                      UnitAttr:$pure);
   let results = (outs Variadic<AnyType>);
 
   let assemblyFormat = [{

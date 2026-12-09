@@ -106,3 +106,19 @@ hw.module @procedural_call(in %en : i1, in %a : i32) {
     llhd.yield
   }
 }
+
+// A call of a pure function is a pure call, left a DPI call of the wrapper,
+// in a procedural region as at module level.
+// CHECK-LABEL: hw.module @pure_call
+// CHECK: sim.func.dpi.call @dot_wrapper(%a) {pure} : (i32) -> i32
+// CHECK: llhd.combinational
+// CHECK-NEXT: sim.func.dpi.call @dot_wrapper(%a) {pure} : (i32) -> i32
+sim.func.dpi @dot(in %a : i32, return return : i32) attributes {pure}
+hw.module @pure_call(in %a : i32, out x : i32, out y : i32) {
+  %0 = sim.func.dpi.call @dot(%a) : (i32) -> i32
+  %1 = llhd.combinational -> i32 {
+    %2 = sim.func.dpi.call @dot(%a) : (i32) -> i32
+    llhd.yield %2 : i32
+  }
+  hw.output %0, %1 : i32, i32
+}

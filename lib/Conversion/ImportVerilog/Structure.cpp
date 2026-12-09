@@ -2188,6 +2188,8 @@ Context::declareCallableImpl(const slang::ast::SubroutineSymbol &subroutine,
         builder, loc, StringAttr::get(getContext(), qualifiedName), *dpiSig,
         /*argumentLocs=*/ArrayAttr(),
         StringAttr::get(getContext(), subroutine.name));
+    if (subroutine.flags.has(slang::ast::MethodFlags::Pure))
+      dpiOp.setPure(true);
     setVisibilityAndExportAttr(dpiOp);
     lowering = std::make_unique<FunctionLowering>(dpiOp);
     insertedOp = dpiOp;

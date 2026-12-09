@@ -171,3 +171,29 @@ func.func @ReadMemDimsMismatch(%arg0: !sim.dstring, %arg1: !hw.array<16xi8>) {
 func.func @VariantDuplicateAlternative(%arg0: !sim.variant<a: i32, a: i8>) {
   return
 }
+
+// -----
+
+// expected-error @below {{a pure function cannot have 'out' or 'inout' arguments}}
+sim.func.dpi @PureWithOutput(in %a : i32, out b : i32, return return : i32) attributes {pure}
+
+// -----
+
+// expected-error @below {{a pure function must return a value}}
+sim.func.dpi @PureVoid(in %a : i32) attributes {pure}
+
+// -----
+
+sim.func.dpi @NotPure(in %a : i32, return return : i32)
+hw.module @PureCallOfNotPure(in %a : i32) {
+  // expected-error @below {{a pure call of 'NotPure', which is not a pure function}}
+  %0 = sim.func.dpi.call @NotPure(%a) {pure} : (i32) -> i32
+}
+
+// -----
+
+sim.func.dpi @Pure(in %a : i32, return return : i32) attributes {pure}
+hw.module @PureClockedCall(in %clk : !seq.clock, in %a : i32) {
+  // expected-error @below {{a pure call has no clock and no enable}}
+  %0 = sim.func.dpi.call @Pure(%a) clock %clk {pure} : (i32) -> i32
+}

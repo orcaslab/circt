@@ -4978,6 +4978,8 @@ endmodule
 
 // Test that DPI-C imported functions are emitted as extern declarations
 
+// CHECK:  moore.func.dpi private @pure_dpi(in %a : !moore.i32, return return : !moore.i32) attributes {pure, verilogName = "pure_dpi"}
+
 // CHECK:  moore.func.dpi private @void_dpi(in %a : !moore.i32)
 // CHECK-NOT: return
 
@@ -4990,6 +4992,7 @@ endmodule
 // CHECK:  moore.func.dpi private @dpi_inout(in %a : !moore.i32, inout %b : !moore.i32, return return : !moore.i32)
 // CHECK-NOT: return
 
+import "DPI-C" pure function int pure_dpi(input int a);
 import "DPI-C" function void void_dpi(input int a);
 import "DPI-C" function int nonvoid_dpi(input int a);
 import "DPI-C" function void dpi_with_output(input int a, output int b);

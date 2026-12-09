@@ -368,3 +368,13 @@ func.func @test_failure_eval(%state: !arc.storage, %cond: i1) {
   arc.terminate %ctx, false
   return
 }
+
+// A pure DPI call left by the state lowering is a call of its wrapper.
+func.func private @PureWrapper(i32) -> i32
+// CHECK-LABEL: llvm.func @PureDpiCall
+func.func @PureDpiCall(%a: i32) -> i32 {
+  // CHECK: [[R:%.+]] = llvm.call @PureWrapper(%arg0) : (i32) -> i32
+  // CHECK: llvm.return [[R]]
+  %0 = sim.func.dpi.call @PureWrapper(%a) {pure} : (i32) -> i32
+  return %0 : i32
+}

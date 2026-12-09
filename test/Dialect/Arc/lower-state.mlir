@@ -562,6 +562,19 @@ hw.module @UnclockedDpiCall(in %a: i42, out b: i42) {
   hw.output %0 : i42
 }
 
+// A pure call stays a DPI call, computed only where its result is needed.
+sim.func.dpi @PureI42(in %a : i42, return return : i42) attributes {pure}
+// CHECK-LABEL: arc.model @PureDpiCall
+hw.module @PureDpiCall(in %a: i42, out b: i42) {
+  // CHECK-NOT: sim.func.dpi.call @PureI42(%in_a)
+  // CHECK: [[TMP1:%.+]] = arc.state_read %in_a
+  // CHECK-NEXT: [[TMP2:%.+]] = sim.func.dpi.call @PureI42([[TMP1]]) {pure}
+  // CHECK-NEXT: arc.state_write %out_b = [[TMP2]]
+  %0 = sim.func.dpi.call @PureI42(%a) {pure} : (i42) -> i42
+  %1 = sim.func.dpi.call @PureI42(%a) {pure} : (i42) -> i42
+  hw.output %0 : i42
+}
+
 // CHECK-LABEL: arc.model @ClockedDpiCall
 hw.module @ClockedDpiCall(in %clock: !seq.clock, in %a: i42, out b: i42) {
   // CHECK: [[Q0:%.+]] = arc.alloc_state %arg0 {name = "q0"}

@@ -261,15 +261,29 @@ LogicalResult LowerDPIFuncPass::lowerDPI() {
   LoweringState state;
   state.nameSpace.add(op);
   auto &symbolTable = getAnalysis<SymbolTable>();
+  // The pure functions (IEEE 1800-2017 §35.5.2), whose calls are pure.
+  DenseSet<StringAttr> pureFuncs;
+  for (auto simFunc : op.getOps<sim::DPIFuncOp>())
+    if (simFunc.getPure())
+      pureFuncs.insert(simFunc.getSymNameAttr());
   for (auto simFunc : llvm::make_early_inc_range(op.getOps<sim::DPIFuncOp>()))
     if (failed(lowerDPIFuncOp(simFunc, state, symbolTable)))
       return failure();
 
   auto result = op.walk([&](sim::DPICallOp callOp) -> WalkResult {
-    auto callee =
-        state.dpiFuncDeclMapping.lookup(callOp.getCalleeAttr().getAttr());
+    auto calleeName = callOp.getCalleeAttr().getAttr();
+    auto callee = state.dpiFuncDeclMapping.lookup(calleeName);
     if (callee)
       callOp.setCallee(callee.getSymNameAttr());
+    // An unclocked call of a pure function is pure: it stays a DPI call,
+    // free of memory effects, so later passes may remove, move and merge it
+    // (it becomes a plain call when lowered to LLVM).
+    bool isPure = !callOp.getClock() && !callOp.getEnable() &&
+                  (callOp.getPure() || pureFuncs.contains(calleeName));
+    if (isPure) {
+      callOp.setPure(true);
+      return WalkResult::advance();
+    }
     // In a procedural region (a combinational block, a process), an unclocked
     // call is made when control reaches it: a plain function call.
     if (!callOp.getClock() && !callOp.getEnable() &&

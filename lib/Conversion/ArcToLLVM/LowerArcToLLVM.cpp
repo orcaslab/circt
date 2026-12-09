@@ -1151,6 +1151,21 @@ struct SetNextWakeupOpLowering
 
 } // namespace
 
+/// An unclocked DPI call left by the state lowering (a pure call, see
+/// `sim.func.dpi.call`) is a call of its wrapper function.
+static LogicalResult convert(sim::DPICallOp op, sim::DPICallOp::Adaptor adaptor,
+                             ConversionPatternRewriter &rewriter,
+                             const TypeConverter &converter) {
+  if (op.getClock() || op.getEnable())
+    return rewriter.notifyMatchFailure(op, "clocked DPI call");
+  SmallVector<Type> resultTypes;
+  if (failed(converter.convertTypes(op.getResultTypes(), resultTypes)))
+    return failure();
+  rewriter.replaceOpWithNewOp<func::CallOp>(op, op.getCalleeAttr(), resultTypes,
+                                            adaptor.getInputs());
+  return success();
+}
+
 static LogicalResult convert(arc::ExecuteOp op, arc::ExecuteOp::Adaptor adaptor,
                              ConversionPatternRewriter &rewriter,
                              const TypeConverter &converter) {
@@ -1939,6 +1954,7 @@ void LowerArcToLLVMPass::runOnOperation() {
   >(converter, &getContext());
   // clang-format on
   patterns.add<ExecuteOp>(convert);
+  patterns.add<sim::DPICallOp>(convert);
 
   StringCache stringCache;
   patterns.add<SimEmitValueOpLowering, SimPrintFormattedProcOpLowering>(

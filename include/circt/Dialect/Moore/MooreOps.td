@@ -3881,7 +3881,8 @@ def DPIFuncOp : MooreOp<"func.dpi",
     `moore.func.dpi` models a DPI-imported function declaration in Moore IR.
     Each argument has a direction (`in`, `out`, `inout`, `return`), name, and
     type. MooreToCore reconstructs a `sim::DPIFunctionType` for lowering to
-    `sim.func.dpi`.
+    `sim.func.dpi`. The `pure` attribute marks an `import "DPI-C" pure
+    function` (IEEE 1800-2017 §35.5.2).
   }];
 
   let arguments = (ins
@@ -3891,7 +3892,8 @@ def DPIFuncOp : MooreOp<"func.dpi",
     ArrayAttr:$dpi_arg_names,
     OptionalAttr<LocationArrayAttr>:$argument_locs,
     OptionalAttr<StrAttr>:$verilogName,
-    OptionalAttr<StrAttr>:$sym_visibility
+    OptionalAttr<StrAttr>:$sym_visibility,
+    UnitAttr:$pure
   );
   let regions = (region AnyRegion:$body);
 
