@@ -74,3 +74,21 @@ hw.module @already_lowered_call(in %clock : !seq.clock, in %in: i32, out o: i32)
   %0 = sim.func.dpi.call @already_lowered(%in) clock %clock : (i32) -> i32
   hw.output %0 : i32
 }
+
+// Packed vectors that are not a C integer's width go through svBitVecVal
+// arrays (IEEE 1800-2017 Annex H): 32 bits to an element.
+sim.func.dpi @vec(in %frm: i3, in %row: i512, out flags: i5, out sum: i64)
+// CHECK-LABEL:  func.func private @vec(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr)
+// CHECK-LABEL:  func.func @vec_wrapper(%arg0: i3, %arg1: i512) -> (i5, i64) {
+// CHECK:         [[FRM:%.+]] = llvm.alloca %{{.*}} x i32
+// CHECK:         [[FRMX:%.+]] = llvm.zext %arg0 : i3 to i32
+// CHECK:         llvm.store [[FRMX]], [[FRM]] : i32, !llvm.ptr
+// CHECK:         [[ROW:%.+]] = llvm.alloca %{{.*}} x i512
+// CHECK:         llvm.store %arg1, [[ROW]] : i512, !llvm.ptr
+// CHECK:         [[FLAGS:%.+]] = llvm.alloca %{{.*}} x i32
+// CHECK:         [[SUM:%.+]] = llvm.alloca %{{.*}} x i64
+// CHECK:         call @vec([[FRM]], [[ROW]], [[FLAGS]], [[SUM]])
+// CHECK:         [[F32:%.+]] = llvm.load [[FLAGS]] : !llvm.ptr -> i32
+// CHECK:         [[F5:%.+]] = llvm.trunc [[F32]] : i32 to i5
+// CHECK:         [[S:%.+]] = llvm.load [[SUM]] : !llvm.ptr -> i64
+// CHECK:         return [[F5]], [[S]] : i5, i64

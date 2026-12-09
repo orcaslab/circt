@@ -70,6 +70,25 @@ struct LowerDPIFuncPass : public sim::impl::LowerDPIFuncBase<LowerDPIFuncPass> {
 
 } // namespace
 
+/// IEEE 1800-2017 Annex H: a packed vector is passed through an svBitVecVal
+/// array, 32 bits to an element and the least significant first, except where
+/// it has the width of a C integer type (bit, byte, shortint, int, longint),
+/// which is passed by value. (The integer types reaching here no longer say
+/// whether they were declared `int` or `bit [31:0]`: a vector of a C type's
+/// width is passed as that type.)
+static bool isPassedByValue(Type type) {
+  auto width = cast<IntegerType>(type).getWidth();
+  return width == 1 || width == 8 || width == 16 || width == 32 ||
+         width == 64;
+}
+
+/// The storage of a value passed through an svBitVecVal array: its width
+/// rounded up to whole 32-bit elements, laid out least significant first.
+static Type getVectorStorageType(Type type) {
+  return IntegerType::get(type.getContext(),
+                          llvm::alignTo(cast<IntegerType>(type).getWidth(), 32));
+}
+
 LogicalResult LowerDPIFuncPass::lowerDPIFuncOp(sim::DPIFuncOp simFunc,
                                                LoweringState &loweringState,
                                                SymbolTable &symbolTable) {
@@ -91,7 +110,10 @@ LogicalResult LowerDPIFuncPass::lowerDPIFuncOp(sim::DPIFuncOp simFunc,
 
     switch (arg.dir) {
     case sim::DPIDirection::Input:
-      dpiFunctionArgumentTypes.push_back(arg.type);
+      dpiFunctionArgumentTypes.push_back(
+          !arg.type.isInteger() || isPassedByValue(arg.type)
+              ? arg.type
+              : LLVM::LLVMPointerType::get(arg.type.getContext()));
       break;
     case sim::DPIDirection::Output:
     case sim::DPIDirection::InOut:
@@ -146,16 +168,40 @@ LogicalResult LowerDPIFuncPass::lowerDPIFuncOp(sim::DPIFuncOp simFunc,
 
   builder.setInsertionPointToStart(funcOp.addEntryBlock());
   SmallVector<Value> functionInputs;
-  SmallVector<std::pair<Type, Value>> wrapperOutputAllocas;
+  // Each output's type, its storage's type and its storage.
+  SmallVector<std::tuple<Type, Type, Value>> wrapperOutputAllocas;
+  auto storageTypeOf = [](Type type) {
+    return isPassedByValue(type) ? type : getVectorStorageType(type);
+  };
+  // A slot holding `type` as the C function reads and writes it.
+  auto allocaFor = [&](Type type) -> Value {
+    auto one = LLVM::ConstantOp::create(builder, builder.getI64IntegerAttr(1));
+    return LLVM::AllocaOp::create(
+        builder, builder.getType<LLVM::LLVMPointerType>(), storageTypeOf(type),
+        one);
+  };
+  auto storeTo = [&](Value value, Value slot) {
+    auto storage = storageTypeOf(value.getType());
+    if (storage != value.getType())
+      value = LLVM::ZExtOp::create(builder, storage, value);
+    LLVM::StoreOp::create(builder, value, slot);
+  };
   Value explicitReturnValue;
 
   size_t inputIndex = 0;
   for (auto &arg : dpiArgs) {
     switch (arg.dir) {
-    case sim::DPIDirection::Input:
-      functionInputs.push_back(funcOp.getArgument(inputIndex));
+    case sim::DPIDirection::Input: {
+      Value input = funcOp.getArgument(inputIndex);
+      if (input.getType().isInteger() && !isPassedByValue(input.getType())) {
+        auto slot = allocaFor(input.getType());
+        storeTo(input, slot);
+        input = slot;
+      }
+      functionInputs.push_back(input);
       ++inputIndex;
       break;
+    }
     case sim::DPIDirection::Return:
       break;
     case sim::DPIDirection::Ref:
@@ -163,23 +209,19 @@ LogicalResult LowerDPIFuncPass::lowerDPIFuncOp(sim::DPIFuncOp simFunc,
       ++inputIndex;
       break;
     case sim::DPIDirection::Output: {
-      auto one =
-          LLVM::ConstantOp::create(builder, builder.getI64IntegerAttr(1));
-      auto alloca = LLVM::AllocaOp::create(
-          builder, builder.getType<LLVM::LLVMPointerType>(), arg.type, one);
+      auto alloca = allocaFor(arg.type);
       functionInputs.push_back(alloca);
-      wrapperOutputAllocas.push_back({arg.type, alloca});
+      wrapperOutputAllocas.push_back(
+          {arg.type, storageTypeOf(arg.type), alloca});
       break;
     }
     case sim::DPIDirection::InOut: {
-      auto one =
-          LLVM::ConstantOp::create(builder, builder.getI64IntegerAttr(1));
-      auto alloca = LLVM::AllocaOp::create(
-          builder, builder.getType<LLVM::LLVMPointerType>(), arg.type, one);
-      LLVM::StoreOp::create(builder, funcOp.getArgument(inputIndex), alloca);
+      auto alloca = allocaFor(arg.type);
+      storeTo(funcOp.getArgument(inputIndex), alloca);
       ++inputIndex;
       functionInputs.push_back(alloca);
-      wrapperOutputAllocas.push_back({arg.type, alloca});
+      wrapperOutputAllocas.push_back(
+          {arg.type, storageTypeOf(arg.type), alloca});
       break;
     }
     }
@@ -191,8 +233,12 @@ LogicalResult LowerDPIFuncPass::lowerDPIFuncOp(sim::DPIFuncOp simFunc,
 
   SmallVector<Value> results;
   results.reserve(wrapperOutputAllocas.size() + (explicitReturnValue ? 1 : 0));
-  for (auto [type, alloca] : wrapperOutputAllocas)
-    results.push_back(LLVM::LoadOp::create(builder, type, alloca));
+  for (auto [type, storage, alloca] : wrapperOutputAllocas) {
+    Value result = LLVM::LoadOp::create(builder, storage, alloca);
+    if (storage != type)
+      result = LLVM::TruncOp::create(builder, type, result);
+    results.push_back(result);
+  }
   if (explicitReturnValue)
     results.push_back(explicitReturnValue);
 
