@@ -26,6 +26,7 @@
 // }
 //===----------------------------------------------------------------------===//
 
+#include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/Sim/SimOps.h"
 #include "circt/Dialect/Sim/SimPasses.h"
 #include "circt/Support/Namespace.h"
@@ -154,6 +155,12 @@ LogicalResult LowerDPIFuncPass::lowerDPIFuncOp(sim::DPIFuncOp simFunc,
                                 funcType);
     // External function needs to be private.
     func.setPrivate();
+    // A 1-bit argument is a C `svBit`/`svLogic` (an unsigned char), which a C
+    // caller zero-extends: so must this one.
+    for (auto [index, type] : llvm::enumerate(funcType.getInputs()))
+      if (type.isInteger(1))
+        func.setArgAttr(index, LLVM::LLVMDialect::getZExtAttrName(),
+                        builder.getUnitAttr());
   }
 
   // Create a wrapper module that calls a DPI function.
@@ -263,6 +270,18 @@ LogicalResult LowerDPIFuncPass::lowerDPI() {
         state.dpiFuncDeclMapping.lookup(callOp.getCalleeAttr().getAttr());
     if (callee)
       callOp.setCallee(callee.getSymNameAttr());
+    // In a procedural region (a combinational block, a process), an unclocked
+    // call is made when control reaches it: a plain function call.
+    if (!callOp.getClock() && !callOp.getEnable() &&
+        !isa<hw::HWModuleOp>(callOp->getParentOp())) {
+      OpBuilder builder(callOp);
+      auto call = func::CallOp::create(builder, callOp.getLoc(),
+                                       callOp.getCalleeAttr(),
+                                       callOp.getResultTypes(),
+                                       callOp.getInputs());
+      callOp.replaceAllUsesWith(call.getResults());
+      callOp.erase();
+    }
     return WalkResult::advance();
   });
   if (result.wasInterrupted())

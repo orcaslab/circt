@@ -92,3 +92,17 @@ sim.func.dpi @vec(in %frm: i3, in %row: i512, out flags: i5, out sum: i64)
 // CHECK:         [[F5:%.+]] = llvm.trunc [[F32]] : i32 to i5
 // CHECK:         [[S:%.+]] = llvm.load [[SUM]] : !llvm.ptr -> i64
 // CHECK:         return [[F5]], [[S]] : i5, i64
+
+// A 1-bit argument is zero-extended, as a C caller extends an svBit; a call
+// in a procedural region is a plain call.
+// CHECK-LABEL: func.func private @bits(i1 {llvm.zeroext}, i32)
+// CHECK-LABEL: hw.module @procedural_call
+// CHECK: llhd.combinational
+// CHECK-NEXT: func.call @bits_wrapper(%en, %a) : (i1, i32) -> ()
+sim.func.dpi @bits(in %en : i1, in %a : i32)
+hw.module @procedural_call(in %en : i1, in %a : i32) {
+  llhd.combinational {
+    sim.func.dpi.call @bits(%en, %a) : (i1, i32) -> ()
+    llhd.yield
+  }
+}
