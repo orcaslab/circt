@@ -113,3 +113,90 @@ hw.module @ForwardUniformCombinationalYields(in %a: i42, in %b: i1, out z: i42, 
   }
   hw.output %0#0, %0#1, %0#2 : i42, i1, i42
 }
+
+// An array assigned element by element reads its previous value, the op's own
+// result; when every element is overwritten on every path, no bit of that read
+// reaches a result and it is replaced by zero (no combinational loop).
+// CHECK-LABEL: hw.module @DeadSelfRead(
+hw.module @DeadSelfRead(in %a: i8, in %b: i1, out z: !hw.array<2xi8>) {
+  // CHECK-NEXT: [[ZERO:%.+]] = hw.constant 0 : i8
+  // CHECK-NEXT: [[R:%.+]] = llhd.combinational
+  // CHECK: comb.concat [[ZERO]], %{{.+}} : i8, i8
+  // CHECK: comb.concat [[ZERO]], %a : i8, i8
+  // CHECK-NOT: [[R]]
+  // CHECK: hw.output [[R]]
+  %old = hw.bitcast %0 : (!hw.array<2xi8>) -> i16
+  %0 = llhd.combinational -> !hw.array<2xi8> {
+    %x = func.call @effect8(%a) : (i8) -> i8
+    %hi = comb.extract %old from 8 : (i16) -> i8
+    %v0 = comb.concat %hi, %x : i8, i8
+    %arr0 = hw.bitcast %v0 : (i16) -> !hw.array<2xi8>
+    cf.cond_br %b, ^bb1, ^bb2(%arr0 : !hw.array<2xi8>)
+  ^bb1:
+    %v1 = comb.concat %hi, %a : i8, i8
+    %arr1 = hw.bitcast %v1 : (i16) -> !hw.array<2xi8>
+    cf.br ^bb2(%arr1 : !hw.array<2xi8>)
+  ^bb2(%arr: !hw.array<2xi8>):
+    %i = hw.bitcast %arr : (!hw.array<2xi8>) -> i16
+    %lo = comb.extract %i from 0 : (i16) -> i8
+    %v2 = comb.concat %x, %lo : i8, i8
+    %r = hw.bitcast %v2 : (i16) -> !hw.array<2xi8>
+    llhd.yield %r : !hw.array<2xi8>
+  }
+  hw.output %0 : !hw.array<2xi8>
+}
+
+// The high element is kept on one path: the read is live.
+// CHECK-LABEL: hw.module @LiveSelfRead(
+hw.module @LiveSelfRead(in %a: i8, in %b: i1, out z: !hw.array<2xi8>) {
+  // CHECK-NEXT: [[OLD:%.+]] = hw.bitcast [[R:%.+]] :
+  // CHECK-NEXT: [[R]] = llhd.combinational
+  // CHECK: comb.extract [[OLD]] from 8
+  %old = hw.bitcast %0 : (!hw.array<2xi8>) -> i16
+  %0 = llhd.combinational -> !hw.array<2xi8> {
+    %x = func.call @effect8(%a) : (i8) -> i8
+    %hi = comb.extract %old from 8 : (i16) -> i8
+    %v0 = comb.concat %hi, %x : i8, i8
+    %arr0 = hw.bitcast %v0 : (i16) -> !hw.array<2xi8>
+    cf.cond_br %b, ^bb1, ^bb2(%arr0 : !hw.array<2xi8>)
+  ^bb1:
+    %v1 = comb.concat %x, %a : i8, i8
+    %arr1 = hw.bitcast %v1 : (i16) -> !hw.array<2xi8>
+    cf.br ^bb2(%arr1 : !hw.array<2xi8>)
+  ^bb2(%arr: !hw.array<2xi8>):
+    llhd.yield %arr : !hw.array<2xi8>
+  }
+  hw.output %0 : !hw.array<2xi8>
+}
+
+// A read that decides a branch or reaches a side effect is live.
+// CHECK-LABEL: hw.module @SelfReadIntoCondition(
+hw.module @SelfReadIntoCondition(in %a: i8, out z: i8) {
+  // CHECK-NEXT: [[OLD:%.+]] = comb.extract
+  // CHECK: cf.cond_br [[OLD]]
+  %old = comb.extract %0 from 0 : (i8) -> i1
+  %0 = llhd.combinational -> i8 {
+    %x = func.call @effect8(%a) : (i8) -> i8
+    cf.cond_br %old, ^bb1, ^bb2
+  ^bb1:
+    llhd.yield %x : i8
+  ^bb2:
+    llhd.yield %a : i8
+  }
+  hw.output %0 : i8
+}
+
+// CHECK-LABEL: hw.module @SelfReadIntoEffect(
+hw.module @SelfReadIntoEffect(in %a: i8, out z: i8) {
+  // CHECK-NEXT: [[R:%.+]] = llhd.combinational
+  // CHECK-NEXT: [[X:%.+]] = comb.xor [[R]], %a
+  // CHECK-NEXT: func.call @effect8([[X]])
+  %0 = llhd.combinational -> i8 {
+    %y = comb.xor %0, %a : i8
+    %x = func.call @effect8(%y) : (i8) -> i8
+    llhd.yield %x : i8
+  }
+  hw.output %0 : i8
+}
+
+func.func private @effect8(%arg0: i8) -> i8

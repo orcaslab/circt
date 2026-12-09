@@ -956,6 +956,135 @@ LogicalResult ProcessOp::canonicalize(ProcessOp op, PatternRewriter &rewriter) {
 // CombinationalOp
 //===----------------------------------------------------------------------===//
 
+/// Whether `value`, defined outside `op`, is one of `op`'s own results, or
+/// bits of one (through `hw.bitcast` and `comb.extract`).
+static bool isOwnResult(CombinationalOp op, Value value) {
+  while (auto *defOp = value.getDefiningOp()) {
+    if (defOp == op.getOperation())
+      return true;
+    if (!isa<hw::BitcastOp, comb::ExtractOp>(defOp))
+      return false;
+    value = defOp->getOperand(0);
+  }
+  return false;
+}
+
+/// Whether no bit of `read`, a value defined outside `op`'s region, reaches a
+/// result of `op`, a branch condition or an operation with side effects. A
+/// bit-level dataflow over the region: per value, the bits that may carry bits
+/// of `read`, exact through `comb.extract`, `comb.concat`, `hw.bitcast`, the
+/// bitwise `comb.and`/`or`/`xor`, the data operands of `comb.mux` and block
+/// arguments; any other operation with such a bit in an operand has them in
+/// all the bits of its results.
+static bool readIsDead(CombinationalOp op, Value read) {
+  DenseMap<Value, APInt> taint;
+  SmallVector<Operation *> worklist;
+  auto widthOf = [](Value v) -> int64_t {
+    return hw::getBitWidth(v.getType());
+  };
+  auto maskOf = [&](Value v) -> APInt {
+    if (v == read)
+      return APInt::getAllOnes(widthOf(v));
+    auto it = taint.find(v);
+    if (it != taint.end())
+      return it->second;
+    return APInt::getZero(std::max<int64_t>(widthOf(v), 0));
+  };
+  auto tainted = [&](Value v) { return v == read || taint.count(v); };
+  // Adds `mask` to the bits of `v`; its users are revisited if they grew.
+  auto add = [&](Value v, const APInt &mask) {
+    if (mask.isZero())
+      return;
+    auto [it, inserted] = taint.try_emplace(v, mask);
+    if (!inserted) {
+      APInt grown = it->second | mask;
+      if (grown == it->second)
+        return;
+      it->second = grown;
+    }
+    for (auto *user : v.getUsers())
+      worklist.push_back(user);
+  };
+  for (auto *user : read.getUsers())
+    if (op.getBody().isAncestor(user->getParentRegion()))
+      worklist.push_back(user);
+
+  while (!worklist.empty()) {
+    auto *user = worklist.pop_back_val();
+    if (!op.getBody().isAncestor(user->getParentRegion()))
+      continue;
+    if (user->getParentRegion() != &op.getBody() || user->getNumRegions())
+      return false;
+    if (isa<YieldOp>(user)) {
+      if (llvm::any_of(user->getOperands(), tainted))
+        return false;
+      continue;
+    }
+    if (auto branch = dyn_cast<BranchOpInterface>(user)) {
+      // forwarded operands into the successors' arguments; any other operand
+      // (a condition) must not carry bits of the read
+      DenseSet<unsigned> forwarded;
+      for (unsigned i = 0, e = user->getNumSuccessors(); i < e; ++i) {
+        auto operands = branch.getSuccessorOperands(i);
+        if (operands.getProducedOperandCount())
+          return false;
+        auto forwardedRange = operands.getForwardedOperands();
+        for (auto [operand, arg] :
+             llvm::zip(forwardedRange, user->getSuccessor(i)->getArguments())) {
+          if (widthOf(arg) < 0 && tainted(operand))
+            return false;
+          if (tainted(operand))
+            add(arg, maskOf(operand));
+        }
+        if (!forwardedRange.empty())
+          for (unsigned k = 0, n = forwardedRange.size(); k < n; ++k)
+            forwarded.insert(forwardedRange.getBeginOperandIndex() + k);
+      }
+      for (auto &operand : user->getOpOperands())
+        if (!forwarded.contains(operand.getOperandNumber()) &&
+            tainted(operand.get()))
+          return false;
+      continue;
+    }
+    if (!isMemoryEffectFree(user) || user->hasTrait<OpTrait::IsTerminator>())
+      return false;
+    for (auto result : user->getResults())
+      if (widthOf(result) < 0)
+        return false;
+    if (auto extract = dyn_cast<comb::ExtractOp>(user)) {
+      add(extract.getResult(),
+          maskOf(extract.getInput())
+              .extractBits(widthOf(extract.getResult()), extract.getLowBit()));
+    } else if (auto concat = dyn_cast<comb::ConcatOp>(user)) {
+      APInt mask = APInt::getZero(widthOf(concat.getResult()));
+      unsigned offset = 0;
+      for (auto operand : llvm::reverse(concat.getInputs())) {
+        mask.insertBits(maskOf(operand), offset);
+        offset += widthOf(operand);
+      }
+      add(concat.getResult(), mask);
+    } else if (isa<hw::BitcastOp>(user)) {
+      add(user->getResult(0), maskOf(user->getOperand(0)));
+    } else if (isa<comb::AndOp, comb::OrOp, comb::XorOp>(user)) {
+      APInt mask = APInt::getZero(widthOf(user->getResult(0)));
+      for (auto operand : user->getOperands())
+        mask |= maskOf(operand);
+      add(user->getResult(0), mask);
+    } else if (auto mux = dyn_cast<comb::MuxOp>(user)) {
+      if (tainted(mux.getCond())) {
+        add(mux.getResult(), APInt::getAllOnes(widthOf(mux.getResult())));
+      } else {
+        add(mux.getResult(),
+            maskOf(mux.getTrueValue()) | maskOf(mux.getFalseValue()));
+      }
+    } else {
+      for (auto result : user->getResults())
+        add(result, APInt::getAllOnes(widthOf(result)));
+    }
+  }
+  return true;
+}
+
 LogicalResult CombinationalOp::canonicalize(CombinationalOp op,
                                             PatternRewriter &rewriter) {
   // Inline the combinational region if it consists of a single block and
@@ -969,6 +1098,38 @@ LogicalResult CombinationalOp::canonicalize(CombinationalOp op,
     return success();
   }
 
+  // A read of the region's own result (the previous value of a variable the
+  // process assigns, e.g. an array written element by element: each element's
+  // assignment reads the whole array) whose bits are all overwritten before
+  // they reach a result, a branch condition or a side effect: the result does
+  // not depend on it. Replaced by zero, it no longer makes a combinational
+  // loop through the op.
+  bool changed = false;
+  {
+    SetVector<Value> reads;
+    op.getBody().walk([&](Operation *inner) {
+      for (auto operand : inner->getOperands())
+        if (!op.getBody().isAncestor(operand.getParentRegion()) &&
+            isOwnResult(op, operand) && hw::getBitWidth(operand.getType()) > 0)
+          reads.insert(operand);
+    });
+    for (auto read : reads) {
+      if (!readIsDead(op, read))
+        continue;
+      rewriter.setInsertionPoint(op);
+      auto width = hw::getBitWidth(read.getType());
+      Value zero =
+          hw::ConstantOp::create(rewriter, op.getLoc(), APInt::getZero(width));
+      if (zero.getType() != read.getType())
+        zero =
+            hw::BitcastOp::create(rewriter, op.getLoc(), read.getType(), zero);
+      rewriter.replaceUsesWithIf(read, zero, [&](OpOperand &use) {
+        return op.getBody().isAncestor(use.getOwner()->getParentRegion());
+      });
+      changed = true;
+    }
+  }
+
   // A result every `llhd.yield` gives the same value, defined outside the
   // region or a constant, is that value, even where the region has side
   // effects that keep it (a DPI call, say): e.g. the `true` enable of a signal
@@ -977,7 +1138,6 @@ LogicalResult CombinationalOp::canonicalize(CombinationalOp op,
   for (auto &block : op.getBody())
     if (auto yield = dyn_cast<YieldOp>(block.getTerminator()))
       yields.push_back(yield);
-  bool changed = false;
   for (auto result : op.getResults()) {
     if (result.use_empty() || yields.empty())
       continue;
