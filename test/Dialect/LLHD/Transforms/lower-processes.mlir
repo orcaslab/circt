@@ -277,3 +277,41 @@ hw.module @DelayedWaitsAreNotCombinational(in %v0: i1, in %v1: i1, in %v2: i1) {
     llhd.wait delay %0, ^bb1
   }
 }
+
+// A constant-index field of a signal the process waits on is observed: any
+// change of the field is a change of the signal.
+// CHECK-LABEL: @ObservedFieldOfObservedSignal
+hw.module @ObservedFieldOfObservedSignal(in %u: !hw.array<2xi42>, in %a: i42, out z: i42) {
+  %false = hw.constant false
+  %x = llhd.sig %u : <!hw.array<2xi42>>
+  %0 = llhd.prb %x : !hw.array<2xi42>
+  %x0 = llhd.sig.array_get %x[%false] : <!hw.array<2xi42>>
+  %1 = llhd.prb %x0 : i42
+  // CHECK-NOT: llhd.process
+  // CHECK: llhd.combinational -> i42
+  %2 = llhd.process -> i42 {
+    cf.br ^bb1
+  ^bb1:
+    %3 = comb.add %1, %a : i42
+    llhd.wait yield (%3 : i42), (%0, %a : !hw.array<2xi42>, i42), ^bb1
+  }
+  hw.output %2 : i42
+}
+
+// A dynamic-index field is not: the index may change while the signal does
+// not.
+// CHECK-LABEL: @DynamicFieldOfObservedSignal
+hw.module @DynamicFieldOfObservedSignal(in %u: !hw.array<2xi42>, in %i: i1, in %a: i42, out z: i42) {
+  %x = llhd.sig %u : <!hw.array<2xi42>>
+  %0 = llhd.prb %x : !hw.array<2xi42>
+  %xi = llhd.sig.array_get %x[%i] : <!hw.array<2xi42>>
+  %1 = llhd.prb %xi : i42
+  // CHECK: llhd.process
+  %2 = llhd.process -> i42 {
+    cf.br ^bb1
+  ^bb1:
+    %3 = comb.add %1, %a : i42
+    llhd.wait yield (%3 : i42), (%0, %a : !hw.array<2xi42>, i42), ^bb1
+  }
+  hw.output %2 : i42
+}

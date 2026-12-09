@@ -11,7 +11,9 @@
 #include "circt/Dialect/LLHD/LLHDPasses.h"
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "llhd-lower-processes"
@@ -193,6 +195,25 @@ void Lowering::markObservedValues() {
 
   while (!worklist.empty()) {
     auto value = worklist.pop_back_val();
+
+    // A constant-index projection of an observed signal (`x[0]` of `x`) is
+    // observed too: any change of the field is a change of the signal.
+    if (isa<RefType>(value.getType())) {
+      for (auto *user : value.getUsers()) {
+        bool constant = TypeSwitch<Operation *, bool>(user)
+                            .Case<SigArrayGetOp>([](auto op) {
+                              return matchPattern(op.getIndex(), m_Constant());
+                            })
+                            .Case<SigExtractOp>([](auto op) {
+                              return matchPattern(op.getLowBit(), m_Constant());
+                            })
+                            .Case<SigStructExtractOp>([](auto) { return true; })
+                            .Default([](auto) { return false; });
+        if (constant && user->getOperand(0) == value)
+          markObserved(user->getResult(0));
+      }
+    }
+
     auto *op = value.getDefiningOp();
     if (!op)
       continue;
