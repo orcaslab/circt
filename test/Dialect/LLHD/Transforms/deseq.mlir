@@ -1427,3 +1427,70 @@ hw.module @FieldPreset(in %clock: i1, in %d: i4) {
   %a = llhd.sig.struct_extract %s["a"] : <!hw.struct<a: i4, b: i4>>
   llhd.drv %a, %1 after %0 if %2 : i4
 }
+
+sim.func.dpi private @dpi_divide(in %a : i32, in %b : i32, out q : i32, out r : i32)
+
+// A DPI call made at the clock edge (`always @(posedge clk) if (en)
+// dpi_divide(a, b, q, r);`), whose results the registers take as they are:
+// a clocked call, the registers its results.
+// CHECK-LABEL: @ClockedDPICall(
+hw.module @ClockedDPICall(in %clk: i1, in %en: i1, in %a: i32, in %b: i32, out q: i32, out r: i32) {
+  %c0_i32 = hw.constant 0 : i32
+  %true = hw.constant true
+  %false = hw.constant false
+  %q = llhd.sig %c0_i32 : <i32>
+  %r = llhd.sig %c0_i32 : <i32>
+  // CHECK-NOT: llhd.process
+  // CHECK: [[CLK:%.+]] = seq.to_clock %clk
+  // CHECK: [[CALL:%.+]]:2 = sim.func.dpi.call @dpi_divide(%a, %b) clock [[CLK]] enable {{%.+}}#1
+  // CHECK: llhd.assign %q, [[CALL]]#0 :
+  // CHECK: llhd.assign %r, [[CALL]]#1 :
+  %0:4 = llhd.process -> i32, i1, i32, i1 {
+    cf.br ^bb1(%clk, %c0_i32, %false, %c0_i32, %false : i1, i32, i1, i32, i1)
+  ^bb1(%1: i1, %2: i32, %3: i1, %4: i32, %5: i1):
+    llhd.wait yield (%2, %3, %4, %5 : i32, i1, i32, i1), (%clk : i1), ^bb2(%1 : i1)
+  ^bb2(%6: i1):
+    %7 = comb.xor bin %6, %true : i1
+    %8 = comb.and bin %7, %clk : i1
+    cf.cond_br %8, ^bb3, ^bb1(%clk, %c0_i32, %false, %c0_i32, %false : i1, i32, i1, i32, i1)
+  ^bb3:
+    cf.cond_br %en, ^bb4, ^bb1(%clk, %c0_i32, %false, %c0_i32, %false : i1, i32, i1, i32, i1)
+  ^bb4:
+    %9:2 = sim.func.dpi.call @dpi_divide(%a, %b) : (i32, i32) -> (i32, i32)
+    cf.br ^bb1(%clk, %9#0, %true, %9#1, %true : i1, i32, i1, i32, i1)
+  }
+  llhd.assign %q, %0#0 if %0#1 : i32
+  llhd.assign %r, %0#2 if %0#3 : i32
+  %10 = llhd.prb %q : i32
+  %11 = llhd.prb %r : i32
+  hw.output %10, %11 : i32, i32
+}
+
+// A register also written on another path (`else q <= a;`) is not the call's
+// result: the process stays.
+// CHECK-LABEL: @ClockedDPICallOtherPath(
+hw.module @ClockedDPICallOtherPath(in %clk: i1, in %en: i1, in %a: i32, in %b: i32, out q: i32) {
+  %c0_i32 = hw.constant 0 : i32
+  %true = hw.constant true
+  %false = hw.constant false
+  %q = llhd.sig %c0_i32 : <i32>
+  // CHECK: llhd.process
+  // CHECK: sim.func.dpi.call @dpi_divide(%a, %b) :
+  %0:2 = llhd.process -> i32, i1 {
+    cf.br ^bb1(%clk, %c0_i32, %false : i1, i32, i1)
+  ^bb1(%1: i1, %2: i32, %3: i1):
+    llhd.wait yield (%2, %3 : i32, i1), (%clk : i1), ^bb2(%1 : i1)
+  ^bb2(%6: i1):
+    %7 = comb.xor bin %6, %true : i1
+    %8 = comb.and bin %7, %clk : i1
+    cf.cond_br %8, ^bb3, ^bb1(%clk, %c0_i32, %false : i1, i32, i1)
+  ^bb3:
+    cf.cond_br %en, ^bb4, ^bb1(%clk, %a, %true : i1, i32, i1)
+  ^bb4:
+    %9:2 = sim.func.dpi.call @dpi_divide(%a, %b) : (i32, i32) -> (i32, i32)
+    cf.br ^bb1(%clk, %9#0, %true : i1, i32, i1)
+  }
+  llhd.assign %q, %0#0 if %0#1 : i32
+  %10 = llhd.prb %q : i32
+  hw.output %10 : i32
+}

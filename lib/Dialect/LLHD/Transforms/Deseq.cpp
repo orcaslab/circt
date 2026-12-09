@@ -15,6 +15,7 @@
 #include "circt/Dialect/LLHD/LLHDPasses.h"
 #include "circt/Dialect/SV/SVAttributes.h"
 #include "circt/Dialect/Seq/SeqOps.h"
+#include "circt/Dialect/Sim/SimOps.h"
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -296,6 +297,7 @@ struct Deseq {
 
   bool matchDrives();
   bool matchDrive(DriveInfo &drive);
+  bool matchDPICalls();
   bool matchDriveClock(DriveInfo &drive,
                        ArrayRef<std::pair<DNFTerm, ValueEntry>> valueTable);
   bool
@@ -334,6 +336,15 @@ struct Deseq {
   SmallDenseMap<Value, Value, 1> materializedInverters;
   /// A map of operations that have been checked to be valid reset values.
   DenseMap<Operation *, bool> staticOps;
+  /// The DPI calls in the process (`always @(posedge clk) if (en) f(a, q);`).
+  /// A call is made at the clock edge, and the registers it feeds hold its
+  /// results: such a call becomes a clocked `sim.func.dpi.call`, whose results
+  /// are those registers (see `matchDPICalls`).
+  SmallVector<sim::DPICallOp> dpiCalls;
+  /// The clocked call that replaces each DPI call of the process.
+  DenseMap<Operation *, sim::DPICallOp> clockedCalls;
+  /// The drives whose registers hold a DPI call's result: the call, the result.
+  DenseMap<Operation *, std::pair<sim::DPICallOp, unsigned>> dpiDrives;
 
   /// The boolean expression computed for an `i1` value in the IR.
   DenseMap<ValueField, TruthTable> booleanLattice;
@@ -414,6 +425,8 @@ LogicalResult Deseq::deseq() {
   // by a register.
   if (!matchDrives())
     return success();
+  if (!matchDPICalls())
+    return success();
 
   // Make the drives unconditional and capture the conditional behavior as
   // register operations.
@@ -439,6 +452,13 @@ bool Deseq::analyzeProcess() {
     for (auto &op : block) {
       if (isa<WaitOp, HaltOp>(op))
         continue;
+      // A DPI call is checked once the registers are known (`matchDPICalls`).
+      if (auto call = dyn_cast<sim::DPICallOp>(op);
+          call && !call.getClock() && !call.getEnable() &&
+          call->getNumResults() != 0) {
+        dpiCalls.push_back(call);
+        continue;
+      }
       if (!isMemoryEffectFree(&op)) {
         LLVM_DEBUG({
           llvm::dbgs() << "Skipping " << process.getLoc()
@@ -1086,6 +1106,106 @@ bool Deseq::matchDrives() {
   return true;
 }
 
+/// Check that every DPI call of the process can be made a clocked call: the
+/// call is made exactly when the registers it feeds take a new value, and those
+/// registers take its results as they are. Its block then branches straight to
+/// the wait, passing the results as the values the wait yields for those
+/// registers' drives, and `true` as their enables; the results go nowhere else;
+/// and its inputs can be computed outside the process. (Each register has a
+/// single clocked entry in its value table, so it is enabled only on a path
+/// through the call's block, which defines the value it takes.)
+bool Deseq::matchDPICalls() {
+  // Whether a value can be recomputed outside the process.
+  SmallPtrSet<Operation *, 8> outsideOk;
+  std::function<bool(Value, unsigned)> isAvailableOutside = [&](Value value,
+                                                                unsigned depth) {
+    if (value.getParentRegion()->isProperAncestor(&process.getBody()))
+      return true;
+    auto *op = value.getDefiningOp();
+    if (!op || depth > 16 || op->getNumRegions() != 0 ||
+        !isMemoryEffectFree(op))
+      return false;
+    if (outsideOk.contains(op))
+      return true;
+    for (auto operand : op->getOperands())
+      if (!isAvailableOutside(operand, depth + 1))
+        return false;
+    outsideOk.insert(op);
+    return true;
+  };
+
+  for (auto call : dpiCalls) {
+    auto fail = [&](const Twine &why) {
+      LLVM_DEBUG(llvm::dbgs() << "- Aborting: DPI call " << call << ": " << why
+                              << "\n");
+      return false;
+    };
+    auto branch = dyn_cast<cf::BranchOp>(call->getBlock()->getTerminator());
+    if (!branch || branch.getDest() != wait->getBlock())
+      return fail("its block does not branch to the wait");
+    for (auto input : call.getInputs())
+      if (!isAvailableOutside(input, 0))
+        return fail("an input is computed in the process");
+
+    // Each result is passed to the wait's block, which yields it as is.
+    for (auto result : call.getResults()) {
+      for (auto &use : result.getUses()) {
+        if (use.getOwner() != branch)
+          return fail("a result is used in the process");
+        auto arg = wait->getBlock()->getArgument(use.getOperandNumber());
+        if (!llvm::all_of(arg.getUsers(),
+                          [&](Operation *user) { return user == wait; }))
+          return fail("a result is used in the process");
+      }
+    }
+
+    // The registers it feeds: their drive's value is the result on the call's
+    // path, its enable `true` on that path and `false` on every other path to
+    // the wait. A register so fed takes a new value exactly when the call is
+    // made, and takes its result. It has no reset.
+    auto yieldedArg = [&](Value processResult) -> BlockArgument {
+      auto result = dyn_cast<OpResult>(processResult);
+      if (!result || result.getOwner() != process)
+        return {};
+      auto yielded = wait.getYieldOperands()[result.getResultNumber()];
+      auto arg = dyn_cast<BlockArgument>(yielded);
+      if (!arg || arg.getOwner() != wait->getBlock())
+        return {};
+      return arg;
+    };
+    unsigned fed = 0;
+    for (auto &drive : driveInfos) {
+      auto valueArg = yieldedArg(drive.op.getValue());
+      if (!valueArg)
+        continue;
+      auto value = dyn_cast<OpResult>(
+          branch.getDestOperands()[valueArg.getArgNumber()]);
+      if (!value || value.getOwner() != call)
+        continue;
+      if (drive.reset)
+        return fail("a register it feeds has a reset");
+      auto enableArg = yieldedArg(drive.op.getEnable());
+      if (!enableArg)
+        return fail("a register it feeds has an enable computed elsewhere");
+      for (auto &use : wait->getBlock()->getUses()) {
+        auto pred = dyn_cast<BranchOpInterface>(use.getOwner());
+        if (!pred)
+          return fail("the wait is reached from an unknown terminator");
+        auto operands = pred.getSuccessorOperands(use.getOperandNumber());
+        auto enable = operands[enableArg.getArgNumber()];
+        if (pred == branch ? !matchPattern(enable, m_One())
+                           : !matchPattern(enable, m_Zero()))
+          return fail("a register it feeds is enabled on another path");
+      }
+      dpiDrives[drive.op] = {call, value.getResultNumber()};
+      ++fed;
+    }
+    if (fed == 0)
+      return fail("it feeds no register");
+  }
+  return true;
+}
+
 /// For a given drive op, determine if its drive condition and driven value as
 /// determined by the data flow analysis is implementable by a register op. The
 /// results are stored in the clock and reset info of the given `DriveInfo`.
@@ -1560,6 +1680,56 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
   if (enable && !enable.getParentRegion()->isProperAncestor(&process.getBody()))
     enable = drive.op.getEnable();
 
+  // A register holding a DPI call's result is that call's result, the call
+  // made at the clock edge: a clocked call (see `matchDPICalls`).
+  if (auto it = dpiDrives.find(drive.op); it != dpiDrives.end()) {
+    auto [call, resultNumber] = it->second;
+    {
+      auto &clocked = clockedCalls[call];
+      if (!clocked) {
+        Value callEnable = enable;
+        if (callEnable)
+          callEnable = specializeValue(
+              callEnable, FixedValues{{drive.clock.clock,
+                                       !drive.clock.risingEdge,
+                                       drive.clock.risingEdge}});
+        // The inputs, recomputed outside the process.
+        IRMapping hoisted;
+        std::function<Value(Value)> hoist = [&](Value value) -> Value {
+          if (value.getParentRegion()->isProperAncestor(&process.getBody()))
+            return value;
+          if (auto mapped = hoisted.lookupOrNull(value))
+            return mapped;
+          auto *op = value.getDefiningOp();
+          for (auto operand : op->getOperands())
+            hoist(operand);
+          auto *clone = builder.clone(*op, hoisted);
+          return clone->getResult(cast<OpResult>(value).getResultNumber());
+        };
+        SmallVector<Value> inputs;
+        for (auto input : call.getInputs())
+          inputs.push_back(hoist(input));
+        clocked = sim::DPICallOp::create(builder, call.getLoc(),
+                                         call.getResultTypes(),
+                                         call.getCalleeAttr(), clock,
+                                         callEnable, inputs);
+      }
+      drive.op.getValueMutable().assign(clocked.getResult(resultNumber));
+      drive.op.getEnableMutable().clear();
+      TimeAttr attr;
+      if (drive.op.getTime() &&
+          matchPattern(drive.op.getTime(), m_Constant(&attr)) &&
+          attr.getTime() == 0 && attr.getDelta() == 1) {
+        auto assignOp =
+            AssignOp::create(builder, drive.op.getLoc(), drive.op.getSignal(),
+                             drive.op.getValue(), Value{});
+        drive.op.erase();
+        drive.op = assignOp;
+      }
+      return success();
+    }
+  }
+
   // Determine the value. If the value is trivially available outside the
   // process, use it directly. If it is a constant, move the constant outside
   // the process.
@@ -1830,6 +2000,23 @@ ValueRange Deseq::specializeProcess(FixedValues fixedValues) {
               continue;
             }
           }
+        }
+
+        // A DPI call is made at the clock edge by its clocked call; what it
+        // returns here feeds only the registers that call replaces.
+        if (auto call = dyn_cast<sim::DPICallOp>(oldOp);
+            call && llvm::is_contained(dpiCalls, call)) {
+          for (auto result : call.getResults()) {
+            auto width = hw::getBitWidth(result.getType());
+            Value zero = hw::ConstantOp::create(
+                builder, call.getLoc(),
+                builder.getIntegerType(std::max<int64_t>(width, 0)), 0);
+            if (zero.getType() != result.getType())
+              zero = hw::BitcastOp::create(builder, call.getLoc(),
+                                           result.getType(), zero);
+            mapping.map(result, zero);
+          }
+          continue;
         }
 
         // Otherwise clone the operation.
