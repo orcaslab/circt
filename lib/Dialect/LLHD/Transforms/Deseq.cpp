@@ -341,6 +341,9 @@ struct Deseq {
   /// results: such a call becomes a clocked `sim.func.dpi.call`, whose results
   /// are those registers (see `matchDPICalls`).
   SmallVector<sim::DPICallOp> dpiCalls;
+  /// The `$time` reads of the process. A register samples the time of its
+  /// clock edge: each read moves out of the process once it is lowered.
+  SmallVector<CurrentTimeOp> timeReads;
   /// The clocked call that replaces each DPI call of the process.
   DenseMap<Operation *, sim::DPICallOp> clockedCalls;
   /// The drives whose registers hold a DPI call's result: the call, the result.
@@ -428,6 +431,28 @@ LogicalResult Deseq::deseq() {
   if (!matchDPICalls())
     return success();
 
+  // The process reads the time only after a clock edge: the register samples
+  // the time at that edge, which is the time read outside the process.
+  if (!timeReads.empty()) {
+    // The blocks that run before the first wait (at time zero).
+    SmallPtrSet<Block *, 8> beforeWait;
+    SmallVector<Block *> worklist{&process.getBody().front()};
+    while (!worklist.empty()) {
+      auto *block = worklist.pop_back_val();
+      if (!beforeWait.insert(block).second || block == wait->getBlock())
+        continue;
+      llvm::append_range(worklist, block->getSuccessors());
+    }
+    for (auto time : timeReads) {
+      if (beforeWait.contains(time->getBlock())) {
+        LLVM_DEBUG(llvm::dbgs() << "- Aborting: time read before the wait\n");
+        return success();
+      }
+    }
+  }
+  for (auto time : timeReads)
+    time->moveBefore(process);
+
   // Make the drives unconditional and capture the conditional behavior as
   // register operations.
   if (failed(implementRegisters()))
@@ -452,6 +477,11 @@ bool Deseq::analyzeProcess() {
     for (auto &op : block) {
       if (isa<WaitOp, HaltOp>(op))
         continue;
+      // A `$time` read after the wait reads the time of the trigger.
+      if (auto time = dyn_cast<CurrentTimeOp>(op)) {
+        timeReads.push_back(time);
+        continue;
+      }
       // A DPI call is checked once the registers are known (`matchDPICalls`).
       if (auto call = dyn_cast<sim::DPICallOp>(op);
           call && !call.getClock() && !call.getEnable() &&

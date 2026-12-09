@@ -1494,3 +1494,34 @@ hw.module @ClockedDPICallOtherPath(in %clk: i1, in %en: i1, in %a: i32, in %b: i
   %10 = llhd.prb %q : i32
   hw.output %10 : i32
 }
+
+// A register that samples `$time` at the clock edge reads the time outside
+// the process.
+// CHECK-LABEL: @ClockedTimeRead(
+hw.module @ClockedTimeRead(in %clk: i1, out t: i64) {
+  %c0_i64 = hw.constant 0 : i64
+  %true = hw.constant true
+  %false = hw.constant false
+  %t = llhd.sig %c0_i64 : <i64>
+  // CHECK-NOT: llhd.process
+  // CHECK: [[TIME:%.+]] = llhd.current_time
+  // CHECK: llhd.combinational
+  // CHECK: llhd.time_to_int [[TIME]]
+  // CHECK: seq.firreg {{%.+}}#0 clock
+  %0:2 = llhd.process -> i64, i1 {
+    cf.br ^bb1(%clk, %c0_i64, %false : i1, i64, i1)
+  ^bb1(%1: i1, %2: i64, %3: i1):
+    llhd.wait yield (%2, %3 : i64, i1), (%clk : i1), ^bb2(%1 : i1)
+  ^bb2(%4: i1):
+    %5 = comb.xor bin %4, %true : i1
+    %6 = comb.and bin %5, %clk : i1
+    cf.cond_br %6, ^bb3, ^bb1(%clk, %c0_i64, %false : i1, i64, i1)
+  ^bb3:
+    %7 = llhd.current_time
+    %8 = llhd.time_to_int %7
+    cf.br ^bb1(%clk, %8, %true : i1, i64, i1)
+  }
+  llhd.assign %t, %0#0 if %0#1 : i64
+  %9 = llhd.prb %t : i64
+  hw.output %9 : i64
+}
