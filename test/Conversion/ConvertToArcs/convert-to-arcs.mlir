@@ -360,3 +360,24 @@ hw.module @ResetFromRegister(in %clock: !seq.clock, in %in: i1, in %rst: i1, out
   %data = seq.compreg %in, %clock reset %rst_d, %false : i1
   hw.output %data : i1
 }
+
+// A combinational process with side effects (a DPI call) becomes an
+// `arc.execute` that executes on a change only; one without stays plain.
+func.func private @dpi_effect(i32) -> i32
+// CHECK-LABEL: hw.module @CombinationalWithEffects
+hw.module @CombinationalWithEffects(in %a: i32, out x: i32, out y: i32) {
+  // CHECK: arc.execute (%a : i32) -> (i32) attributes {on_change} {
+  // CHECK: func.call @dpi_effect
+  %0 = llhd.combinational -> i32 {
+    %2 = func.call @dpi_effect(%a) : (i32) -> i32
+    llhd.yield %2 : i32
+  }
+  // CHECK: arc.execute (%a : i32) -> (i32) {
+  // CHECK-NEXT: ^bb0
+  // CHECK-NEXT: comb.mul
+  %1 = llhd.combinational -> i32 {
+    %3 = comb.mul %a, %a : i32
+    llhd.yield %3 : i32
+  }
+  hw.output %0, %1 : i32, i32
+}

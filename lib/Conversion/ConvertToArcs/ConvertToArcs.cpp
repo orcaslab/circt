@@ -545,9 +545,12 @@ static LogicalResult convert(llhd::CombinationalOp op,
   auto operands =
       mlir::makeRegionIsolatedFromAbove(rewriter, op.getBody(), cloneIntoBody);
 
-  // Create a replacement `arc.execute` op.
-  auto executeOp =
-      ExecuteOp::create(rewriter, op.getLoc(), resultTypes, operands);
+  // Create a replacement `arc.execute` op. A combinational process only
+  // reexecutes when a value it uses changes: where its body has side effects
+  // (a DPI call, say), the replacement must also execute on a change only.
+  bool hasEffects = !mlir::isMemoryEffectFree(op);
+  auto executeOp = ExecuteOp::create(rewriter, op.getLoc(), resultTypes,
+                                     operands, /*on_change=*/hasEffects);
   executeOp.getBody().takeBody(op.getBody());
   rewriter.replaceOp(op, executeOp.getResults());
   return success();

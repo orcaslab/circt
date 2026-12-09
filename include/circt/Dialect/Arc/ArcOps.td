@@ -1025,8 +1025,15 @@ def ExecuteOp : ArcOp<"execute", [
     Any SSA values defined outside the op that are used inside the body have to
     be captured as operands and then referred to as entry block arguments in the
     body.
+
+    With the `on_change` attribute, the body is executed only when an operand
+    differs from the operands of its previous execution, and on the first
+    evaluation; otherwise the op produces the results of that execution. This
+    is the semantics of a combinational process (`llhd.combinational`, an
+    `always @(*)` block), which only reexecutes when a value it uses changes,
+    and matters when its body has side effects, such as a DPI call.
   }];
-  let arguments = (ins Variadic<AnyType>:$inputs);
+  let arguments = (ins Variadic<AnyType>:$inputs, UnitAttr:$on_change);
   let results = (outs Variadic<AnyType>:$results);
   let regions = (region MinSizedRegion<1>:$body);
   let assemblyFormat = [{

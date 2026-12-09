@@ -149,7 +149,7 @@ struct ConvertExecute : public OpConversionPattern<arc::ExecuteOp> {
                                                 resultTypes)))
       return failure();
     auto newOp = arc::ExecuteOp::create(rewriter, op.getLoc(), resultTypes,
-                                   adaptor.getInputs());
+                                        adaptor.getInputs(), op.getOnChange());
     rewriter.inlineRegionBefore(op.getBody(), newOp.getBody(),
                                 newOp.getBody().end());
     if (failed(rewriter.convertRegionTypes(&newOp.getBody(),

@@ -575,6 +575,44 @@ hw.module @PureDpiCall(in %a: i42, out b: i42) {
   hw.output %0 : i42
 }
 
+// An `arc.execute` that executes on a change only keeps its last operands and
+// results in state: its body executes on the first evaluation and when an
+// operand differs.
+// CHECK-LABEL: arc.model @ExecuteOnChange
+hw.module @ExecuteOnChange(in %a: i42, out b: i42) {
+  // CHECK-DAG: [[DONE:%.+]] = arc.alloc_state %arg0 : (!arc.storage) -> !arc.state<i1>
+  // CHECK-DAG: [[LASTA:%.+]] = arc.alloc_state %arg0 : (!arc.storage) -> !arc.state<i42>
+  // CHECK-DAG: [[LASTR:%.+]] = arc.alloc_state %arg0 : (!arc.storage) -> !arc.state<i42>
+  // CHECK: arc.initial {
+  // CHECK:   arc.state_write [[DONE]] = %false
+  // CHECK: [[A:%.+]] = arc.state_read %in_a
+  // CHECK: [[D:%.+]] = arc.state_read [[DONE]]
+  // CHECK: [[ND:%.+]] = comb.xor [[D]], %true
+  // CHECK: [[LA:%.+]] = arc.state_read [[LASTA]]
+  // CHECK: [[NE:%.+]] = comb.icmp ne [[A]], [[LA]]
+  // CHECK: [[CH:%.+]] = comb.or [[ND]], [[NE]]
+  // CHECK: [[R:%.+]] = scf.if [[CH]] -> (i42) {
+  // CHECK:   [[X:%.+]] = arc.execute ([[A]] : i42) -> (i42) {
+  // CHECK:     func.call @IdI42
+  // CHECK:   }
+  // CHECK-NOT: on_change
+  // CHECK:   arc.state_write [[LASTA]] = [[A]]
+  // CHECK:   arc.state_write [[LASTR]] = [[X]]
+  // CHECK:   arc.state_write [[DONE]] = %true
+  // CHECK:   scf.yield [[X]]
+  // CHECK: } else {
+  // CHECK:   [[L:%.+]] = arc.state_read [[LASTR]]
+  // CHECK:   scf.yield [[L]]
+  // CHECK: }
+  // CHECK: arc.state_write %out_b = [[R]]
+  %0 = arc.execute (%a : i42) -> (i42) attributes {on_change} {
+  ^bb0(%arg0: i42):
+    %1 = func.call @IdI42(%arg0) : (i42) -> i42
+    arc.output %1 : i42
+  }
+  hw.output %0 : i42
+}
+
 // CHECK-LABEL: arc.model @ClockedDpiCall
 hw.module @ClockedDpiCall(in %clock: !seq.clock, in %a: i42, out b: i42) {
   // CHECK: [[Q0:%.+]] = arc.alloc_state %arg0 {name = "q0"}

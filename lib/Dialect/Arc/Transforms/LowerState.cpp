@@ -93,6 +93,7 @@ struct OpLowering {
   LogicalResult lowerDefault();
   LogicalResult lower(StateOp op);
   LogicalResult lower(sim::DPICallOp op);
+  LogicalResult lower(ExecuteOp op);
   LogicalResult
   lowerStateful(Value clock, Value enable, Value reset, ValueRange inputs,
                 ResultRange results,
@@ -168,6 +169,14 @@ struct ModuleLowering {
   DenseMap<Value, Value> allocatedInitials;
   /// The allocated storage for taps.
   DenseMap<Operation *, Value> allocatedTaps;
+  /// The storage of an `arc.execute` that executes on a change only: whether
+  /// it has executed, the operands and the results of its last execution. All
+  /// its phases' lowerings share it.
+  struct ExecuteMemo {
+    Value executed;
+    SmallVector<Value> inputs, results;
+  };
+  DenseMap<Operation *, ExecuteMemo> executeMemos;
 
   /// A mapping from unlowered clocks to a value indicating a posedge. This is
   /// used to not create an excessive number of posedge detectors.
@@ -436,7 +445,7 @@ static scf::IfOp createOrReuseIf(OpBuilder &builder, Value condition,
 LogicalResult OpLowering::lower() {
   return TypeSwitch<Operation *, LogicalResult>(op)
       // Operations with special lowering.
-      .Case<StateOp, sim::DPICallOp, MemoryOp, TapOp, InstanceOp,
+      .Case<StateOp, sim::DPICallOp, ExecuteOp, MemoryOp, TapOp, InstanceOp,
             CoroutineInstanceOp, hw::TriggeredOp, hw::OutputOp, seq::InitialOp,
             llhd::FinalOp, llhd::CurrentTimeOp, sim::ClockedTerminateOp>(
           [&](auto op) { return lower(op); })
@@ -481,6 +490,115 @@ LogicalResult OpLowering::lowerDefault() {
        llvm::zip(op->getResults(), clonedOp->getResults()))
     module.loweredValues[{oldResult, phase}] = newResult;
 
+  return success();
+}
+
+/// The bit width of a type that can be held in state and compared, or 0.
+static unsigned getMemoBitWidth(Type type) {
+  auto width = hw::getBitWidth(type);
+  return width > 0 ? width : 0;
+}
+
+/// `value` as an integer of its bit width.
+static Value asInteger(OpBuilder &builder, Location loc, Value value) {
+  if (isa<IntegerType>(value.getType()))
+    return value;
+  auto type = builder.getIntegerType(getMemoBitWidth(value.getType()));
+  return BitcastOp::create(builder, loc, type, value);
+}
+
+/// Lower an `arc.execute`. One that executes on a change only (`on_change`)
+/// compares its operands with those of its last execution, kept in state, and
+/// executes its body only if one differs (or it has not executed yet);
+/// otherwise its results are those of the last execution, also kept in state.
+/// Every other one is cloned.
+LogicalResult OpLowering::lower(ExecuteOp op) {
+  if (!op.getOnChange() || (phase != Phase::Old && phase != Phase::New) ||
+      !llvm::all_of(op.getOperandTypes(), getMemoBitWidth) ||
+      !llvm::all_of(op.getResultTypes(), getMemoBitWidth))
+    return lowerDefault();
+
+  SmallVector<Value> inputs;
+  for (auto operand : op.getInputs())
+    inputs.push_back(lowerValue(operand, phase));
+  if (initial)
+    return success();
+  if (llvm::is_contained(inputs, Value{}))
+    return failure();
+
+  auto loc = op.getLoc();
+  auto &memo = module.executeMemos[op];
+  if (!memo.executed) {
+    auto alloc = [&](Type type) {
+      return AllocStateOp::create(module.allocBuilder, loc,
+                                  StateType::get(type), module.storageArg)
+          .getResult();
+    };
+    memo.executed = alloc(module.builder.getI1Type());
+    for (auto type : op.getOperandTypes())
+      memo.inputs.push_back(alloc(type));
+    for (auto type : op.getResultTypes())
+      memo.results.push_back(alloc(type));
+    // Not executed yet: the first evaluation executes the body.
+    auto no = ConstantOp::create(module.initialBuilder, loc,
+                                 module.initialBuilder.getI1Type(), 0);
+    StateWriteOp::create(module.initialBuilder, loc, memo.executed, no);
+  }
+
+  // Changed: not executed yet, or an operand differs from the last ones.
+  auto &builder = module.builder;
+  auto yes = ConstantOp::create(builder, loc, builder.getI1Type(), 1);
+  Value changed = comb::XorOp::create(
+      builder, loc, StateReadOp::create(builder, loc, memo.executed), yes);
+  for (auto [input, state] : llvm::zip(inputs, memo.inputs)) {
+    auto last = StateReadOp::create(builder, loc, state);
+    auto differs = comb::ICmpOp::create(builder, loc, comb::ICmpPredicate::ne,
+                                        asInteger(builder, loc, input),
+                                        asInteger(builder, loc, last));
+    changed = comb::OrOp::create(builder, loc, changed, differs);
+  }
+
+  // The `scf.if` yields the results as integers (the lowering of an `scf.if`
+  // to LLVM takes no aggregates).
+  SmallVector<Type> intTypes;
+  for (auto type : op.getResultTypes())
+    intTypes.push_back(builder.getIntegerType(getMemoBitWidth(type)));
+  auto ifOp = scf::IfOp::create(builder, loc, intTypes, changed,
+                                /*withElseRegion=*/true);
+  auto yieldAsIntegers = [&](ValueRange values) {
+    SmallVector<Value> ints;
+    for (auto value : values)
+      ints.push_back(asInteger(builder, loc, value));
+    scf::YieldOp::create(builder, loc, ints);
+  };
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(ifOp.thenBlock());
+    IRMapping mapping;
+    mapping.map(op.getInputs(), inputs);
+    auto clonedOp = cast<ExecuteOp>(builder.clone(*op, mapping));
+    clonedOp.removeOnChangeAttr();
+    for (auto [input, state] : llvm::zip(inputs, memo.inputs))
+      StateWriteOp::create(builder, loc, state, input);
+    for (auto [result, state] : llvm::zip(clonedOp.getResults(), memo.results))
+      StateWriteOp::create(builder, loc, state, result);
+    StateWriteOp::create(builder, loc, memo.executed, yes);
+    yieldAsIntegers(clonedOp.getResults());
+
+    builder.setInsertionPointToStart(ifOp.elseBlock());
+    SmallVector<Value> lastResults;
+    for (auto state : memo.results)
+      lastResults.push_back(StateReadOp::create(builder, loc, state));
+    yieldAsIntegers(lastResults);
+  }
+
+  for (auto [oldResult, newResult] :
+       llvm::zip(op.getResults(), ifOp.getResults())) {
+    Value value = newResult;
+    if (value.getType() != oldResult.getType())
+      value = BitcastOp::create(builder, loc, oldResult.getType(), value);
+    module.loweredValues[{oldResult, phase}] = value;
+  }
   return success();
 }
 
