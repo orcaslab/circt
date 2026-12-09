@@ -968,7 +968,36 @@ LogicalResult CombinationalOp::canonicalize(CombinationalOp op,
     rewriter.eraseOp(terminator);
     return success();
   }
-  return failure();
+
+  // A result every `llhd.yield` gives the same value, defined outside the
+  // region or a constant, is that value, even where the region has side
+  // effects that keep it (a DPI call, say): e.g. the `true` enable of a signal
+  // the region assigns on every path.
+  SmallVector<YieldOp> yields;
+  for (auto &block : op.getBody())
+    if (auto yield = dyn_cast<YieldOp>(block.getTerminator()))
+      yields.push_back(yield);
+  bool changed = false;
+  for (auto result : op.getResults()) {
+    if (result.use_empty() || yields.empty())
+      continue;
+    Value value = yields[0].getOperand(result.getResultNumber());
+    if (!llvm::all_of(yields, [&](YieldOp yield) {
+          return yield.getOperand(result.getResultNumber()) == value;
+        }))
+      continue;
+    if (op.getBody().isAncestor(value.getParentRegion())) {
+      auto *defOp = value.getDefiningOp();
+      if (!defOp || !defOp->hasTrait<OpTrait::ConstantLike>())
+        continue;
+      rewriter.setInsertionPoint(op);
+      value = rewriter.clone(*defOp)->getResult(
+          cast<OpResult>(value).getResultNumber());
+    }
+    rewriter.replaceAllUsesWith(result, value);
+    changed = true;
+  }
+  return success(changed);
 }
 
 //===----------------------------------------------------------------------===//

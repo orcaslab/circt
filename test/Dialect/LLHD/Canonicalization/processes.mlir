@@ -92,3 +92,24 @@ hw.module @CanonProcessHalt1(in %a : i1, in %b : i1,
   }
   hw.output %0#3, %0#0, %0#1, %0#2 : i1, i1, i1, i1
 }
+
+func.func private @effect(i42) -> i42
+
+// A result that every yield gives the same value, defined outside or a
+// constant, is that value, even where side effects keep the region.
+// CHECK-LABEL: hw.module @ForwardUniformCombinationalYields(
+hw.module @ForwardUniformCombinationalYields(in %a: i42, in %b: i1, out z: i42, out en: i1, out c: i42) {
+  // CHECK-NEXT: [[TRUE:%.+]] = hw.constant true
+  // CHECK-NEXT: [[R:%.+]]:3 = llhd.combinational -> i42, i1, i42 {
+  // CHECK: hw.output [[R]]#0, [[TRUE]], %a
+  %0:3 = llhd.combinational -> i42, i1, i42 {
+    %true = hw.constant true
+    %1 = func.call @effect(%a) : (i42) -> i42
+    cf.cond_br %b, ^bb1, ^bb2
+  ^bb1:
+    llhd.yield %1, %true, %a : i42, i1, i42
+  ^bb2:
+    llhd.yield %a, %true, %a : i42, i1, i42
+  }
+  hw.output %0#0, %0#1, %0#2 : i42, i1, i42
+}
