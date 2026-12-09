@@ -30,6 +30,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SetVector.h"
@@ -124,6 +125,16 @@ private:
     FirRegOp dataReg;
   };
   SmallVector<ReadPort> ports;
+  /// Whether `value` is defined where the memory's ports are, the register's
+  /// region or one around it.
+  bool visibleAtReg(Value value) {
+    return value.getParentRegion()->isAncestor(reg->getParentRegion());
+  }
+  /// The ops that compute `value` inside a region nested below the register
+  /// (a read in a process, such as an assertion's message), in the order to
+  /// clone them next to the ports; failure unless they are free of side
+  /// effects and use only values the ports see.
+  LogicalResult collectHoisted(Value value, SetVector<Operation *> &ops);
   unsigned readLatency = 0;
   seq::RUW readUnderWrite = seq::RUW::Undefined;
   void planReadPorts();
@@ -404,7 +415,35 @@ bool MemoryAnalysis::analyze() {
       }
   }
   planReadPorts();
+  // The ports are created next to the register: a read nested in a region
+  // (a process) whose address or enable is computed there has that
+  // computation cloned next to its port, which it must allow.
+  for (auto &port : ports) {
+    SetVector<Operation *> ops;
+    if (failed(collectHoisted(port.addr, ops)) ||
+        (port.enable && failed(collectHoisted(port.enable, ops)))) {
+      LLVM_DEBUG(llvm::dbgs() << "  Read address or enable of " << port.read
+                              << " cannot be computed at the register\n");
+      return false;
+    }
+  }
   return true;
+}
+
+LogicalResult MemoryAnalysis::collectHoisted(Value value,
+                                             SetVector<Operation *> &ops) {
+  if (visibleAtReg(value))
+    return success();
+  auto *op = value.getDefiningOp();
+  if (!op || op->getNumRegions() != 0 || !mlir::isMemoryEffectFree(op))
+    return failure();
+  if (ops.contains(op))
+    return success();
+  for (auto operand : op->getOperands())
+    if (failed(collectHoisted(operand, ops)))
+      return failure();
+  ops.insert(op);
+  return success();
 }
 
 /// Whether a register is a plain pipeline register on the memory's clock.
@@ -642,6 +681,18 @@ void MemoryAnalysis::createFirMemory(SmallVectorImpl<Operation *> &opsToErase) {
 
   auto clock = reg.getClk();
   SmallVector<Value> readData;
+  for (auto &port : ports) {
+    SetVector<Operation *> hoisted;
+    (void)collectHoisted(port.addr, hoisted);
+    if (port.enable)
+      (void)collectHoisted(port.enable, hoisted);
+    IRMapping mapping;
+    for (auto *op : hoisted)
+      builder.clone(*op, mapping);
+    port.addr = mapping.lookupOrDefault(port.addr);
+    if (port.enable)
+      port.enable = mapping.lookupOrDefault(port.enable);
+  }
   for (auto &port : ports) {
     Value enable =
         port.enable ? port.enable

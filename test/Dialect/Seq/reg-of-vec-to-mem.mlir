@@ -267,3 +267,49 @@ hw.module @file_init(in %clk : i1, in %raddr : i2, in %waddr : i2, in %data : i8
   %rev = seq.firreg %next2 clock %clock {seq.firmem_init = #seq.firmem.init<"init.bin", true, true>, seq.firmem_init_reversed} : !hw.array<4xi8>
   hw.output %read, %read2 : i8, i8
 }
+
+// A read in a process (an assertion's message) whose address is computed in
+// the process: the address is computed again next to the read port.
+// CHECK-LABEL: hw.module @read_in_process
+// CHECK: %mem = seq.firmem
+// CHECK: [[ADDR:%.+]] = comb.xor %cidx, %c1_i4 : i4
+// CHECK: [[DATA:%.+]] = seq.firmem.read_port %mem[[[ADDR]]]
+// CHECK: llhd.process
+// CHECK: sim.fmt.hex [[DATA]]
+// CHECK-NOT: seq.firreg
+hw.module @read_in_process(in %clk : !seq.clock, in %we : i1, in %waddr : i4, in %wdata : i8, in %raddr : i4, in %cidx : i4, out rdata : i8) {
+  %c1_i4 = hw.constant 1 : i4
+  %write = hw.array_inject %mem[%waddr], %wdata : !hw.array<16xi8>, i4
+  %next = comb.mux %we, %write, %mem : !hw.array<16xi8>
+  %mem = seq.firreg %next clock %clk : !hw.array<16xi8>
+  %read = hw.array_get %mem[%raddr] : !hw.array<16xi8>, i4
+  llhd.process {
+    %idx = comb.xor %cidx, %c1_i4 : i4
+    %v = hw.array_get %mem[%idx] : !hw.array<16xi8>, i4
+    %f = sim.fmt.hex %v, isUpper false specifierWidth 0 : i8
+    sim.proc.print %f
+    llhd.halt
+  }
+  hw.output %read : i8
+}
+
+// A read in a process whose address depends on the process's own state stays
+// a register array.
+// CHECK-LABEL: hw.module @read_in_process_block_arg
+// CHECK: seq.firreg
+// CHECK-NOT: seq.firmem
+hw.module @read_in_process_block_arg(in %clk : !seq.clock, in %we : i1, in %waddr : i4, in %wdata : i8, in %raddr : i4, in %cidx : i4, out rdata : i8) {
+  %write = hw.array_inject %mem[%waddr], %wdata : !hw.array<16xi8>, i4
+  %next = comb.mux %we, %write, %mem : !hw.array<16xi8>
+  %mem = seq.firreg %next clock %clk : !hw.array<16xi8>
+  %read = hw.array_get %mem[%raddr] : !hw.array<16xi8>, i4
+  llhd.process {
+    cf.br ^bb1(%cidx : i4)
+  ^bb1(%idx: i4):
+    %v = hw.array_get %mem[%idx] : !hw.array<16xi8>, i4
+    %f = sim.fmt.hex %v, isUpper false specifierWidth 0 : i8
+    sim.proc.print %f
+    llhd.halt
+  }
+  hw.output %read : i8
+}
