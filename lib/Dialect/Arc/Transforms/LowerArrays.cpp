@@ -16,6 +16,7 @@
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HW/HWTypes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -80,13 +81,12 @@ struct ConvertFunc : public OpConversionPattern<func::FuncOp> {
 
     SmallVector<Type> newArgTypes;
     SmallVector<Type> newResultTypes;
-    assert(op.getBody().getBlocks().size() == 1);
 
-    // Any array-typed results become parameters.
-    Operation *ret = op.getBody().front().getTerminator();
-    for (Value result : ret->getOperands()) {
-      if (isa<ArrayType>(result.getType())) {
-        Type newType = converter.convertType(result.getType());
+    // Any array-typed results become parameters. (A function of several
+    // blocks, a coroutine's say, returns them from each `func.return`.)
+    for (Type resultType : op.getResultTypes()) {
+      if (isa<ArrayType>(resultType)) {
+        Type newType = converter.convertType(resultType);
         conversion.addInputs(newType);
         newArgTypes.push_back(newType);
       }
@@ -132,6 +132,45 @@ struct ConvertReturn : public OpConversionPattern<func::ReturnOp> {
       }
     }
     rewriter.modifyOpInPlace(op, [&] { op->setOperands(newOperands); });
+    return success();
+  }
+};
+
+/// An `arc.execute` takes and returns array references, and its region's
+/// blocks are converted as a function's are.
+struct ConvertExecute : public OpConversionPattern<arc::ExecuteOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arc::ExecuteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> resultTypes;
+    if (failed(getTypeConverter()->convertTypes(op.getResultTypes(),
+                                                resultTypes)))
+      return failure();
+    auto newOp = arc::ExecuteOp::create(rewriter, op.getLoc(), resultTypes,
+                                   adaptor.getInputs());
+    rewriter.inlineRegionBefore(op.getBody(), newOp.getBody(),
+                                newOp.getBody().end());
+    if (failed(rewriter.convertRegionTypes(&newOp.getBody(),
+                                           *getTypeConverter())))
+      return failure();
+    rewriter.replaceOp(op, newOp.getResults());
+    return success();
+  }
+};
+
+/// Terminators that pass arrays on (to a successor block, out of an
+/// `arc.execute`) pass the array references instead.
+template <typename Op>
+struct ConvertOperands : public OpConversionPattern<Op> {
+  using OpConversionPattern<Op>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.modifyOpInPlace(op,
+                             [&] { op->setOperands(adaptor.getOperands()); });
     return success();
   }
 };
@@ -473,7 +512,9 @@ void LowerArraysPass::runOnOperation() {
     return ArrayRefToArrayOp::create(b, loc, type, values.front());
   });
 
-  patterns.add<ConvertFunc, ConvertReturn, ConvertCall,
+  patterns.add<ConvertFunc, ConvertReturn, ConvertCall, ConvertExecute,
+               ConvertOperands<arc::OutputOp>, ConvertOperands<cf::BranchOp>,
+               ConvertOperands<cf::CondBranchOp>, ConvertOperands<cf::SwitchOp>,
                ConvertAggregateConstant, ConvertArrayGet, ConvertArrayInject,
                ConvertArraySlice, ConvertArrayConcat, ConvertArrayCreate,
                ConvertStorageGet, ConvertMux, ConvertAllocState,

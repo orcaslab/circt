@@ -170,3 +170,34 @@ func.func @test_nested_array_inject(%a: !hw.array<3x!hw.array<2xi32>>, %b: i2, %
   %0 = hw.array_inject %a[%b], %c : !hw.array<3x!hw.array<2xi32>>, i2
   return %0 : !hw.array<3x!hw.array<2xi32>>
 }
+
+// A function of several blocks (a coroutine's, say) passes the references
+// between its blocks and returns them from each `return`.
+// CHECK-LABEL: func.func @test_multi_block
+// CHECK-SAME: (%[[SRET:.*]]: !arc.arrayref<2xi32>, %[[C:.*]]: i1, %[[A:.*]]: !arc.arrayref<2xi32>, %[[B:.*]]: !arc.arrayref<2xi32>) -> !arc.arrayref<2xi32>
+// CHECK-NEXT: cf.cond_br %[[C]], ^bb1(%[[A]] : !arc.arrayref<2xi32>), ^bb1(%[[B]] : !arc.arrayref<2xi32>)
+// CHECK-NEXT: ^bb1(%[[X:.*]]: !arc.arrayref<2xi32>):
+// CHECK-NEXT: %[[R:.*]] = arc.arrayref.copy %[[SRET]] = %[[X]]
+// CHECK-NEXT: return %[[R]]
+func.func @test_multi_block(%c: i1, %a: !hw.array<2xi32>, %b: !hw.array<2xi32>) -> !hw.array<2xi32> {
+  cf.cond_br %c, ^bb1(%a : !hw.array<2xi32>), ^bb1(%b : !hw.array<2xi32>)
+^bb1(%x: !hw.array<2xi32>):
+  return %x : !hw.array<2xi32>
+}
+
+// An `arc.execute` takes the references.
+// CHECK-LABEL: func.func @test_execute
+// CHECK-SAME: (%[[A:.*]]: !arc.arrayref<2xi32>, %[[I:.*]]: i1) -> i32
+// CHECK-NEXT: arc.execute (%[[A]], %[[I]] : !arc.arrayref<2xi32>, i1) -> (i32) {
+// CHECK-NEXT: ^bb0(%[[X:.*]]: !arc.arrayref<2xi32>, %[[J:.*]]: i1):
+// CHECK-NEXT: %[[IDX:.*]] = arith.index_castui %[[J]] : i1 to index
+// CHECK-NEXT: %[[GET:.*]] = arc.arrayref.get %[[X]][%[[IDX]]] : <2xi32> -> i32
+// CHECK-NEXT: arc.output %[[GET]] : i32
+func.func @test_execute(%a: !hw.array<2xi32>, %i: i1) -> i32 {
+  %0 = arc.execute (%a, %i : !hw.array<2xi32>, i1) -> (i32) {
+  ^bb0(%x: !hw.array<2xi32>, %j: i1):
+    %1 = hw.array_get %x[%j] : !hw.array<2xi32>, i1
+    arc.output %1 : i32
+  }
+  return %0 : i32
+}
