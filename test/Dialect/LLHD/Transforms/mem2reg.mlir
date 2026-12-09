@@ -2059,3 +2059,38 @@ hw.module @ElementsOfNested(in %clk : i1, in %set : i1, in %din : i32) {
     cf.br ^bb1
   }
 }
+
+// A loop writes every element of a field of a signal declared outside the
+// process (`for (i...) x[0][i] = a;`). The field's value flows around the loop:
+// each iteration updates what the previous one left, and the final value
+// carries all the writes.
+// CHECK-LABEL: @FieldDrivenInLoop
+hw.module @FieldDrivenInLoop(in %u: !hw.array<2xarray<4xi64>>, in %a: i64) {
+  %false = hw.constant false
+  %c0_i2 = hw.constant 0 : i2
+  %c1_i2 = hw.constant 1 : i2
+  %c-1_i2 = hw.constant -1 : i2
+  %x = llhd.sig %u : <!hw.array<2xarray<4xi64>>>
+  // CHECK: [[X0:%.+]] = llhd.sig.array_get %x[%false]
+  // CHECK: llhd.process
+  llhd.process {
+    // CHECK-NEXT: [[OLD:%.+]] = llhd.prb [[X0]]
+    // CHECK-NEXT: cf.br ^bb1(%c0_i2, [[OLD]] : i2, !hw.array<4xi64>)
+    cf.br ^bb1(%c0_i2 : i2)
+  // CHECK-NEXT: ^bb1([[I:%.+]]: i2, [[V:%.+]]: !hw.array<4xi64>):
+  ^bb1(%i: i2):
+    // CHECK-NEXT: [[NEW:%.+]] = hw.array_inject [[V]][[[I]]], %a
+    %x0 = llhd.sig.array_get %x[%false] : <!hw.array<2xarray<4xi64>>>
+    %e = llhd.sig.array_get %x0[%i] : <!hw.array<4xi64>>
+    llhd.assign %e, %a : i64
+    %done = comb.icmp eq %i, %c-1_i2 : i2
+    %next = comb.add %i, %c1_i2 : i2
+    // CHECK: cf.cond_br {{%.+}}, ^bb2, ^bb1({{%.+}}, [[NEW]] : i2, !hw.array<4xi64>)
+    cf.cond_br %done, ^bb2, ^bb1(%next : i2)
+  // CHECK-NEXT: ^bb2:
+  ^bb2:
+    // CHECK-NEXT: llhd.assign [[X0]], [[NEW]]
+    // CHECK-NEXT: llhd.halt
+    llhd.halt
+  }
+}

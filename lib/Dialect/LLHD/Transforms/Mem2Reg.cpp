@@ -1022,6 +1022,17 @@ LogicalResult Promoter::promote() {
   findPromotableSlots();
   captureAcrossWait();
 
+  // A slot projected in the region from a signal declared outside it names
+  // storage that exists before the region runs: its value must flow in from
+  // the region's entry and around loops, not restart at the projection (in a
+  // loop, `x[k][i] = ...` would otherwise lose the earlier iterations'
+  // writes). Move such projection chains out of the region before the
+  // analysis, as `insertProbes` would after it.
+  for (auto slot : slots)
+    if (auto *op = slot.getDefiningOp();
+        op && !isa<SignalOp>(op) && region.isAncestor(op->getParentRegion()))
+      hoistSlot(op);
+
   // If there are no promotable slots we can still return after ensuring any
   // values live across waits were captured as block arguments above. This
   // keeps the pass semantics while allowing wait capturing to run
