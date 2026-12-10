@@ -1451,6 +1451,10 @@ void Promoter::hoistFieldProjections() {
 /// recursively down the projection tree.
 void Promoter::mergeEqualProjections(Value value, Block *block) {
   auto key = [](Operation *op) -> std::optional<std::string> {
+    // Only projections select a part; any other user of the value (a drive,
+    // which has no result) is left alone.
+    if (!isa<SigArrayGetOp, SigExtractOp, SigStructExtractOp>(op))
+      return std::nullopt;
     std::string k = op->getName().getStringRef().str() + ":";
     llvm::raw_string_ostream os(k);
     op->getResult(0).getType().print(os);

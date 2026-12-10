@@ -2094,3 +2094,30 @@ hw.module @FieldDrivenInLoop(in %u: !hw.array<2xarray<4xi64>>, in %a: i64) {
     llhd.halt
   }
 }
+
+// A field slot hoisted out of a process sits next to a sibling projection of
+// the same signal that the module drives continuously; merging the equal
+// projections outside the process leaves that drive alone.
+// CHECK-LABEL: @HoistNextToDrivenSibling
+hw.module @HoistNextToDrivenSibling(in %u: !hw.array<4xi8>, in %v: i8, in %w: i8) {
+  %c0_i2 = hw.constant 0 : i2
+  %c1_i2 = hw.constant 1 : i2
+  // CHECK: %a = llhd.sig
+  %a = llhd.sig %u : <!hw.array<4xi8>>
+  // CHECK-DAG: [[A0:%.+]] = llhd.sig.array_get %a[%c0_i2]
+  // CHECK-DAG: [[A1:%.+]] = llhd.sig.array_get %a[%c1_i2]
+  // CHECK-DAG: llhd.assign [[A1]], %w
+  %e1 = llhd.sig.array_get %a[%c1_i2] : <!hw.array<4xi8>>
+  llhd.assign %e1, %w : i8
+  // CHECK: llhd.process {
+  llhd.process {
+    %1 = llhd.sig.array_get %a[%c0_i2] : <!hw.array<4xi8>>
+    llhd.assign %1, %v : i8
+    %2 = llhd.prb %1 : i8
+    // CHECK: call @use_i8(%v)
+    func.call @use_i8(%2) : (i8) -> ()
+    // CHECK: llhd.assign [[A0]], %v
+    // CHECK: llhd.halt
+    llhd.halt
+  }
+}
