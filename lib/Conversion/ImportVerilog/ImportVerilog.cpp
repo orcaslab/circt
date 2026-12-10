@@ -609,6 +609,10 @@ void circt::populateLlhdToCorePipeline(
   pm.addPass(llhd::createInlineCallsPass());
   pm.addPass(mlir::createSymbolDCEPass());
 
+  // Global signals (the state of `$timeformat` and of the assertion control
+  // tasks) become signals of the root module, which the rounds below lower.
+  pm.addPass(llhd::createLowerGlobalSignalsPass());
+
   // Lowering one process can make another lowerable: a drive hoisted out of a
   // combinational process lets LowerRefPorts turn its port into a value, the
   // signal Sig2Reg then promotes, or a port found to be a clock, was what kept

@@ -64,6 +64,22 @@ def LowerRefPortsPass : Pass<"llhd-lower-ref-ports", "mlir::ModuleOp"> {
   }];
 }
 
+def LowerGlobalSignalsPass : Pass<"llhd-lower-global-signals",
+                                  "mlir::ModuleOp"> {
+  let summary = "Replace global signals with signals of the root module";
+  let description = [{
+    A global signal (`llhd.global_signal`) is state of the whole design that
+    any module can probe or drive, such as the importer's state for
+    `$timeformat` or for the assertion control tasks. Each one is replaced by
+    an `llhd.sig` in the root module, the one module not instantiated by
+    another that the signal's users are under, initialized as the global was.
+    Every module between the root and a user receives the signal as a new
+    `!llhd.ref` input, so that the global becomes an ordinary signal that
+    Mem2Reg, LowerRefPorts and Sig2Reg lower. A global used outside of an
+    `hw.module`, or by modules under more than one root, is left as it is.
+  }];
+}
+
 def Sig2RegPass : Pass<"llhd-sig2reg", "hw::HWModuleOp"> {
   let summary = "Promote LLHD signals to SSA values.";
   let description = [{

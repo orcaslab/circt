@@ -5,6 +5,7 @@ add_circt_dialect_library(CIRCTLLHDTransforms
   HoistSignals.cpp
   InferNoAliasPorts.cpp
   InlineCalls.cpp
+  LowerGlobalSignals.cpp
   LowerProcesses.cpp
   LowerRefPorts.cpp
   Mem2Reg.cpp
