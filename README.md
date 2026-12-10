@@ -25,6 +25,14 @@ CIRCT fixes and features, kept here until they land upstream:
   (aggregate presets, part-of-signal drives, `keep` registers), and
   `InlineCalls` inlining calls of coroutines that never suspend (a task with no
   timing control, such as PicoRV32's empty `assert` task).
+- **Arc / Sim (arcilator):** DPI functions imported as `pure` are calls with
+  no memory effects; an `always @(*)` block with side effects (a DPI call)
+  executes on a change of its inputs only, as in an event-driven simulator;
+  the previous value of a clock port is a named state (`<port>$prev`), so a
+  driver can evaluate one rising edge per cycle.
+- **LLHD:** a combinational process's dead read of its own result is
+  canonicalized away (a per-element `always_comb` assignment of an array is
+  no longer a false combinational loop for arcilator).
 - **ExportVerilog:** `PrepareForEmission` keeps declaration initializers of
   spilled constants.
 - **HW / Seq:** `hw-expand-array-writes`, aggregates lowered to integers
