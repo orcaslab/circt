@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ImportVerilogInternals.h"
+#include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/Moore/MooreOps.h"
 #include "circt/Dialect/Moore/MooreTypes.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -932,6 +933,28 @@ struct StmtVisitor {
 
   // Handle immediate assertion statements.
   LogicalResult visit(const slang::ast::ImmediateAssertionStatement &stmt) {
+    // An assertion turned off by the assertion control tasks starts no new
+    // attempt.
+    auto enable = context.getAssertionEnable(stmt, loc);
+    if (failed(enable))
+      return failure();
+    if (!*enable)
+      return convertImmediateAssertion(stmt);
+    auto enabled = moore::ToBuiltinIntOp::create(builder, loc, *enable);
+    Block &exitBlock = createBlock();
+    Block &assertBlock = createBlock();
+    cf::CondBranchOp::create(builder, loc, enabled, &assertBlock, &exitBlock);
+    builder.setInsertionPointToEnd(&assertBlock);
+    if (failed(convertImmediateAssertion(stmt)))
+      return failure();
+    if (!isTerminated())
+      cf::BranchOp::create(builder, loc, &exitBlock);
+    builder.setInsertionPointToEnd(&exitBlock);
+    return success();
+  }
+
+  LogicalResult
+  convertImmediateAssertion(const slang::ast::ImmediateAssertionStatement &stmt) {
     auto cond = context.convertRvalueExpression(stmt.cond);
     cond = context.convertToBool(cond);
     if (!cond)
@@ -1016,6 +1039,11 @@ struct StmtVisitor {
     // ClockingAssertionExpr, check for DisableIff inside that).
     Value enable;
     Value property;
+    // An assertion turned off by the assertion control tasks starts no new
+    // attempt.
+    auto gate = context.getAssertionEnable(stmt, loc);
+    if (failed(gate))
+      return failure();
     // Find the outermost propertySpec that isn't ClockingAssertionExpr
     const slang::ast::AssertionExpr *propertySpec;
     const slang::ast::ClockingAssertionExpr *clocking =
@@ -1048,6 +1076,13 @@ struct StmtVisitor {
 
     if (!property)
       return failure();
+
+    if (*gate) {
+      Value gateEnable = context.convertToI1(*gate);
+      enable = enable ? Value(comb::AndOp::create(builder, loc, enable,
+                                                  gateEnable, false))
+                      : gateEnable;
+    }
 
     // Handle assertion statements that don't have an action block.
     if (!stmt.ifTrue || stmt.ifTrue->as_if<slang::ast::EmptyStatement>()) {
@@ -1644,6 +1679,14 @@ struct StmtVisitor {
           return true;
         }
       }
+    }
+
+    // Assertion control tasks (`$assertoff`, `$asserton`, `$assertkill`)
+    if (nameId == ksn::AssertOff || nameId == ksn::AssertOn ||
+        nameId == ksn::AssertKill) {
+      if (failed(context.convertAssertionControl(expr, loc)))
+        return failure();
+      return true;
     }
 
     // Monitor enable/disable tasks (`$monitoron`, `$monitoroff`)

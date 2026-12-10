@@ -492,3 +492,17 @@ module Foo;
   // expected-error @below {{ref argument `p` expects '!moore.ref<struct<{x: i1, y: i1}>>' but call provides '!moore.ref<i2>'}}
   initial useRef(z);
 endmodule
+
+// -----
+
+module Foo(input int n);
+  // expected-error @below {{the levels of `$assertoff` must be a constant non-negative integer}}
+  initial $assertoff(n);
+endmodule
+
+// -----
+
+module Foo;
+  // expected-error @below {{unsupported system call `$assertcontrol`}}
+  initial $assertcontrol(4);
+endmodule

@@ -470,7 +470,8 @@ struct ModuleVisitor : public BaseVisitor {
       return expandInterfaceInstance(instNode);
     }
 
-    auto *moduleLowering = context.convertModuleHeader(body);
+    auto *moduleLowering =
+        context.convertModuleHeader(body, context.getInstanceSpec(instNode));
     if (!moduleLowering)
       return failure();
     auto module = moduleLowering->op;
@@ -1345,6 +1346,11 @@ LogicalResult Context::convertCompilation() {
     }
   }
 
+  // Find the assertions the assertion control tasks control, which can
+  // specialize module bodies.
+  if (failed(analyzeAssertionControl()))
+    return failure();
+
   // Prime the root definition worklist by adding all the top-level modules.
   // Interfaces are not lowered as modules; they are expanded inline at each
   // use site, so skip them here.
@@ -1353,15 +1359,15 @@ LogicalResult Context::convertCompilation() {
     const slang::ast::InstanceBodySymbol *body = getCanonicalBody(*inst);
     if (body->getDefinition().definitionKind !=
         slang::ast::DefinitionKind::Interface)
-      if (!convertModuleHeader(body))
+      if (!convertModuleHeader(body, assertionControlTops.lookup(inst)))
         return failure();
   }
 
   // Convert all the root module definitions.
   while (!moduleWorklist.empty()) {
-    auto *module = moduleWorklist.front();
+    auto [module, spec] = moduleWorklist.front();
     moduleWorklist.pop();
-    if (failed(convertModuleBody(module)))
+    if (failed(convertModuleBody(module, spec)))
       return failure();
   }
 
@@ -1432,7 +1438,8 @@ void Context::convertAttributes(const slang::ast::Symbol &symbol,
 }
 
 ModuleLowering *
-Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
+Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module,
+                             unsigned spec) {
   using slang::ast::ArgumentDirection;
   using slang::ast::MultiPortSymbol;
   using slang::ast::ParameterSymbol;
@@ -1447,7 +1454,7 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
 
   // `module` is the canonical module body if it exists (i.e. deduplicated by
   // slang).
-  auto &slot = modules[module];
+  auto &slot = modules[{module, spec}];
   if (slot)
     return slot.get();
   slot = std::make_unique<ModuleLowering>();
@@ -1748,13 +1755,18 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module) {
   }
 
   // Schedule the body to be lowered.
-  moduleWorklist.push(module);
+  moduleWorklist.push({module, spec});
   return &lowering;
 }
 
 LogicalResult
-Context::convertModuleBody(const slang::ast::InstanceBodySymbol *module) {
-  auto &lowering = *modules[module];
+Context::convertModuleBody(const slang::ast::InstanceBodySymbol *module,
+                           unsigned spec) {
+  auto &lowering = *modules[{module, spec}];
+  auto prevAssertionSpec = currentAssertionSpec;
+  currentAssertionSpec = spec;
+  llvm::scope_exit assertionSpecGuard(
+      [&] { currentAssertionSpec = prevAssertionSpec; });
   const auto *prevDefinition = currentDefinition;
   currentDefinition = &module->getDefinition();
   llvm::scope_exit currentDefinitionGuard(

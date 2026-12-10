@@ -1,6 +1,7 @@
 include(SlangCompilerOptions)
 
 add_circt_translation_library(CIRCTImportVerilog
+  AssertionControl.cpp
   AssertionExpr.cpp
   CaptureAnalysis.cpp
   Expressions.cpp

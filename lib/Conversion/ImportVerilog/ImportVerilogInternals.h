@@ -252,12 +252,15 @@ struct Context {
   /// module "declaration", allowing instances to already refer to a module even
   /// before its body has been lowered.
   /// `module` must be the canonical module body if there is one.
+  /// `spec` selects a specialization of the body (see `AssertionControl`).
   ModuleLowering *
-  convertModuleHeader(const slang::ast::InstanceBodySymbol *module);
+  convertModuleHeader(const slang::ast::InstanceBodySymbol *module,
+                      unsigned spec = 0);
   /// Convert a module's body to the corresponding IR ops. The module op must
   /// have already been created earlier through a `convertModuleHeader` call.
   /// `module` must be the canonical module body if there is one.
-  LogicalResult convertModuleBody(const slang::ast::InstanceBodySymbol *module);
+  LogicalResult convertModuleBody(const slang::ast::InstanceBodySymbol *module,
+                                  unsigned spec);
   /// Attach the `(* ... *)` attributes of a declaration to the op it was
   /// converted to, as SV attributes.
   void convertAttributes(const slang::ast::Symbol &symbol, Operation *op);
@@ -521,7 +524,8 @@ struct Context {
 
   /// How we have lowered modules to MLIR.
   /// The keys must be the slang canonical module bodies where they exist.
-  DenseMap<const slang::ast::InstanceBodySymbol *,
+  /// A body has one lowering per specialization (see `AssertionControl`).
+  DenseMap<std::pair<const slang::ast::InstanceBodySymbol *, unsigned>,
            std::unique_ptr<ModuleLowering>>
       modules;
 
@@ -549,7 +553,8 @@ struct Context {
       virtualIfaceModportLowerings;
   /// A list of modules for which the header has been created, but the body has
   /// not been converted yet.
-  std::queue<const slang::ast::InstanceBodySymbol *> moduleWorklist;
+  std::queue<std::pair<const slang::ast::InstanceBodySymbol *, unsigned>>
+      moduleWorklist;
 
   /// A list of functions for which the declaration has been created, but the
   /// body has not been defined yet.
@@ -700,6 +705,60 @@ struct Context {
 
   /// Pending `$monitor` calls that need to be converted at module level.
   SmallVector<PendingMonitor> pendingMonitors;
+
+  //===--------------------------------------------------------------------===//
+  // Assertion control (`$assertoff`, `$asserton`, `$assertkill`)
+  //===--------------------------------------------------------------------===//
+
+  /// Find the assertions each assertion control task call controls, from the
+  /// instance it runs in, and group the assertions controlled by the same
+  /// calls into classes, each with an enable flag. A module body whose
+  /// instances differ in the classes of their assertions, or of the
+  /// assertions of their sub-instances, is specialized: one lowering per
+  /// distinct set of classes. Does nothing if the design has no such call.
+  LogicalResult analyzeAssertionControl();
+
+  /// The flag enabling `stmt`, an assertion, read as a two-valued `i1`, or a
+  /// null value if no call controls it.
+  FailureOr<Value> getAssertionEnable(const slang::ast::Statement &stmt,
+                                      Location loc);
+
+  /// Convert a call of `$assertoff`, `$asserton` or `$assertkill`: set the
+  /// flags of the classes it controls.
+  LogicalResult convertAssertionControl(const slang::ast::CallExpression &call,
+                                        Location loc);
+
+  /// The specialization of the module that `inst`, an instance in the module
+  /// body being converted, instantiates.
+  unsigned getInstanceSpec(const slang::ast::InstanceSymbol &inst);
+
+  /// The flags and enabled assertions of one specialization of a module body.
+  /// Specialization 0 is the one of a design without assertion control.
+  struct AssertionControlSpec {
+    /// The class of each controlled assertion in the body.
+    DenseMap<const slang::ast::Statement *, unsigned> gates;
+    /// The classes each assertion control call in the body sets.
+    DenseMap<const slang::ast::CallExpression *, SmallVector<unsigned>> sets;
+    /// The specialization each instance in the body instantiates.
+    DenseMap<const slang::ast::InstanceSymbol *, unsigned> children;
+  };
+  SmallVector<AssertionControlSpec> assertionControlSpecs;
+  /// The specialization of each top-level instance.
+  DenseMap<const slang::ast::InstanceSymbol *, unsigned> assertionControlTops;
+  /// Assertions and calls outside of a module body's own statements (in
+  /// functions and tasks, which are lowered once for all the instances of
+  /// their module, and in packages): their classes must be the same in every
+  /// instance. A gate is the class plus one, or zero for an assertion no call
+  /// controls; a conflict is recorded as `std::nullopt`.
+  DenseMap<const slang::ast::Statement *, std::optional<unsigned>>
+      sharedAssertionGates;
+  DenseMap<const slang::ast::CallExpression *,
+           std::optional<SmallVector<unsigned>>>
+      sharedAssertionSets;
+  /// The enable flag of each class, created on first use.
+  SmallVector<moore::GlobalVariableOp> assertionFlags;
+  /// The specialization of the module body being converted.
+  unsigned currentAssertionSpec = 0;
 
 private:
   /// Helper function to extract the commonalities in lowering of functions and
