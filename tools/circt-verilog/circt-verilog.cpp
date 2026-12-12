@@ -164,6 +164,12 @@ struct CLOptions {
       cl::desc("Keep the unpacked array ports of top-level modules unpacked"),
       cl::init(false), cl::cat(cat)};
 
+  cl::opt<bool> dedup{
+      "dedup",
+      cl::desc("Merge equivalent modules, including those that only differ "
+               "in constants used by prints and assertions (hw-dedup)"),
+      cl::init(true), cl::cat(cat)};
+
   cl::opt<bool> sroa{
       "sroa",
       cl::desc("Destructure arrays and structs into individual signals."),
@@ -369,6 +375,7 @@ static void populatePasses(PassManager &pm) {
   options.inferClockPorts = opts.inferClockPorts;
   options.maxUnrollTripCount = opts.maxUnrollTripCount;
   options.sroa = opts.sroa;
+  options.dedup = opts.dedup;
   populateLlhdToCorePipeline(pm, options);
 }
 

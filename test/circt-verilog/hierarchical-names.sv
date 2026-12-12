@@ -24,13 +24,14 @@ module Top();
   SubC c_inst2(.in_val(d_inst.local_val));
 endmodule
 
+// SubD is identical to SubB, and merged into it.
 // CHECK: hw.module private @SubB(out local_val : !llhd.ref<i1>)
 // CHECK: hw.module private @SubC(in %in_val : i1)
-// CHECK: hw.module private @SubD(out local_val : !llhd.ref<i1>)
+// CHECK-NOT: hw.module private @SubD
 
 // CHECK: hw.module @Top() {
 // CHECK:   %[[REF1:.+]] = hw.instance "b_inst" @SubB() -> (local_val: !llhd.ref<i1>)
-// CHECK:   %[[REF2:.+]] = hw.instance "d_inst" @SubD() -> (local_val: !llhd.ref<i1>)
+// CHECK:   %[[REF2:.+]] = hw.instance "d_inst" @SubB() -> (local_val: !llhd.ref<i1>)
 // CHECK:   %[[VAL1:.+]] = llhd.prb %[[REF1]] : i1
 // CHECK:   hw.instance "c_inst1" @SubC(in_val: %[[VAL1]]: i1) -> ()
 // CHECK:   %[[VAL2:.+]] = llhd.prb %[[REF2]] : i1

@@ -209,6 +209,12 @@ struct LlhdToCorePipelineOptions
       llvm::cl::desc("Unroll only the loops of processes with fewer "
                      "iterations (llhd-unroll-loops max-trip-count)"),
       llvm::cl::init(1024)};
+  Option<bool> dedup{
+      *this, "dedup",
+      llvm::cl::desc("Merge equivalent modules, including those that only "
+                     "differ in constants used by prints and assertions "
+                     "(hw-dedup)"),
+      llvm::cl::init(true)};
 };
 void populateLlhdToCorePipeline(mlir::OpPassManager &pm,
                                 const LlhdToCorePipelineOptions &options);

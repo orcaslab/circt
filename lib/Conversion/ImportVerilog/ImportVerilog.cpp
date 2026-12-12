@@ -12,6 +12,7 @@
 
 #include "ImportVerilogInternals.h"
 #include "circt/Conversion/MooreToCore.h"
+#include "circt/Dialect/HW/HWPasses.h"
 #include "circt/Dialect/LLHD/LLHDPasses.h"
 #include "circt/Dialect/Moore/MoorePasses.h"
 #include "circt/Dialect/Seq/SeqPasses.h"
@@ -640,4 +641,10 @@ void circt::populateLlhdToCorePipeline(
     anyPM.addPass(mlir::createCSEPass());
     anyPM.addPass(mlir::createCanonicalizerPass());
   }
+
+  // Each parameter set of a module was elaborated into its own module. Merge
+  // the ones that ended up equivalent, including those that only differ in
+  // constants used by prints and assertions, such as instance names.
+  if (options.dedup)
+    pm.addPass(hw::createHWDedup());
 }

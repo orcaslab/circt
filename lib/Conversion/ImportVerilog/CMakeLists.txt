@@ -21,6 +21,7 @@ add_circt_translation_library(CIRCTImportVerilog
   CIRCTComb
   CIRCTDebug
   CIRCTHW
+  CIRCTHWTransforms
   CIRCTLLHD
   CIRCTLLHDTransforms
   CIRCTLTL
