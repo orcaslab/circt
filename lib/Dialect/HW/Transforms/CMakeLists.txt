@@ -2,6 +2,7 @@ add_circt_dialect_library(CIRCTHWTransforms
   HWAggregatePortsToInt.cpp
   HWAggregateToComb.cpp
   HWConvertBitcasts.cpp
+  HWDedup.cpp
   HWExpandArrayWrites.cpp
   HWBypassInnerSymbols.cpp
   HWIMDeadCodeElim.cpp
@@ -21,6 +22,8 @@ add_circt_dialect_library(CIRCTHWTransforms
   CIRCTHW
   CIRCTSV
   CIRCTSeq
+  CIRCTSim
+  CIRCTVerif
   CIRCTComb
   CIRCTSupport
   MLIRIR

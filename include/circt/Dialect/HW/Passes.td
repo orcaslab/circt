@@ -164,6 +164,65 @@ def HWParameterizeConstantPorts : Pass<"hw-parameterize-constant-ports",
   }];
 }
 
+def HWDedup : Pass<"hw-dedup", "mlir::ModuleOp"> {
+  let summary = "Deduplicate structurally equivalent modules";
+  let description = [{
+    This pass merges private `hw.module`s that are structurally equivalent and
+    replaces the instances of the duplicates with instances of the module that
+    is kept. A frontend that elaborates every parameter set into its own module
+    produces many such duplicates: a parameter that only names an instance in
+    its messages (an instance ID string, a bank number printed in a trace)
+    makes otherwise identical modules distinct.
+
+    Modules are hashed, bucketed by hash and type, and compared op by op, in
+    order. Constants are compared at their uses, by value, so that where they
+    are defined and which uses CSE made share one do not matter. Modules that
+    differ only in hoistable uses of constants are merged too: each such use
+    is routed to a new input port of the module that is kept, and every
+    instance passes its own value. A constant operand that canonicalization
+    dropped because it was the identity element of its operation (`x ^ 0`,
+    `x & ~0`) matches the identity. The modules are visited bottom-up through
+    the instance hierarchy, so that the parents of merged modules, which now
+    instantiate the same module with different constant operands, can merge in
+    turn.
+
+    A use of a constant is hoistable if it only feeds, transitively, debug
+    operations: prints, assertions and simulation control (`sim.print`,
+    `sim.proc.print`, `verif.assert`, `sim.terminate`, ...), processes that
+    contain nothing but such operations, and input ports of other modules that
+    are debug-only in this sense. A constant that feeds hardware logic stays
+    specialized, since turning it into a port would hide it from optimization;
+    `hoist-logic-constants` hoists those as well. Hoisting preserves the
+    semantics either way: the classification only decides what is worth
+    merging.
+
+    Identical private declarations, symbol operations without a body other
+    than modules (such as `sim.func.dpi` declarations emitted once per
+    elaborated module), are merged first, and their uses redirected.
+
+    Public modules, modules with parameters, and modules referenced by any
+    symbol or inner symbol reference other than an `hw.instance` are left
+    untouched. The cost is linear in the size of the IR; hashing and
+    comparison run in parallel.
+  }];
+  let options = [
+    Option<"hoistDebugConstants", "hoist-debug-constants", "bool", "true",
+           "Merge modules that differ in constants only used by debug "
+           "operations, by turning those constants into input ports">,
+    Option<"hoistLogicConstants", "hoist-logic-constants", "bool", "false",
+           "Also merge modules that differ in constants that feed hardware "
+           "logic, by turning those constants into input ports">,
+  ];
+  let statistics = [
+    Statistic<"numModulesMerged", "num-modules-merged",
+              "Number of modules merged into an equivalent module">,
+    Statistic<"numPortsAdded", "num-ports-added",
+              "Number of input ports added for hoisted constants">,
+    Statistic<"numDeclsMerged", "num-decls-merged",
+              "Number of declarations merged into an identical declaration">,
+  ];
+}
+
 def HWBypassInnerSymbols : Pass<"hw-bypass-inner-symbols", "hw::HWModuleOp"> {
   let summary = "Pass through values through inner symbols";
   let description = [{
