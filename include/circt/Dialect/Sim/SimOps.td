@@ -864,6 +864,7 @@ def StringCmpOp : SimOp<"string.cmp", [Pure]> {
     DynamicStringType:$rhs
   );
   let results = (outs I1:$result);
+  let hasFolder = true;
   let assemblyFormat = "$predicate $lhs `,` $rhs attr-dict `:` type($lhs)";
 }
 

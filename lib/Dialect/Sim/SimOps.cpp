@@ -722,6 +722,49 @@ OpFoldResult StringGetOp::fold(FoldAdaptor adaptor) {
 }
 
 //===----------------------------------------------------------------------===//
+// StringCmpOp
+//===----------------------------------------------------------------------===//
+
+OpFoldResult StringCmpOp::fold(FoldAdaptor adaptor) {
+  // Two operands that are the same value compare equal.
+  int cmp;
+  if (getLhs() == getRhs()) {
+    cmp = 0;
+  } else {
+    auto lhs = cast_or_null<StringAttr>(adaptor.getLhs());
+    auto rhs = cast_or_null<StringAttr>(adaptor.getRhs());
+    if (!lhs || !rhs)
+      return {};
+    // Byte-wise lexicographic order of unsigned byte values, as the op's
+    // relational predicates are defined.
+    cmp = lhs.getValue().compare(rhs.getValue());
+  }
+
+  bool result;
+  switch (getPredicate()) {
+  case StringCmpPredicate::eq:
+    result = cmp == 0;
+    break;
+  case StringCmpPredicate::ne:
+    result = cmp != 0;
+    break;
+  case StringCmpPredicate::lt:
+    result = cmp < 0;
+    break;
+  case StringCmpPredicate::le:
+    result = cmp <= 0;
+    break;
+  case StringCmpPredicate::gt:
+    result = cmp > 0;
+    break;
+  case StringCmpPredicate::ge:
+    result = cmp >= 0;
+    break;
+  }
+  return IntegerAttr::get(getType(), result);
+}
+
+//===----------------------------------------------------------------------===//
 // StringSubstrOp
 //===----------------------------------------------------------------------===//
 

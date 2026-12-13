@@ -164,3 +164,42 @@ hw.module @string_substr_6(in %end: i32, out res: !sim.dstring) {
   %sub = sim.string.substr %str[%start : %end]
   hw.output %sub : !sim.dstring
 }
+
+// A comparison of two literals folds to a constant (a string parameter
+// compared in a continuous assignment, e.g. `(OP == "&") ? a : b`).
+// CHECK-LABEL: hw.module @string_cmp_literals
+hw.module @string_cmp_literals(out eq: i1, out ne: i1, out lt: i1, out le: i1,
+                               out gt: i1, out ge: i1, out eq2: i1, out lt2: i1) {
+  // CHECK-DAG: [[F:%.+]] = hw.constant false
+  // CHECK-DAG: [[T:%.+]] = hw.constant true
+  // CHECK-NOT: sim.string.cmp
+  // CHECK: hw.output [[F]], [[T]], [[F]], [[F]], [[T]], [[T]], [[T]], [[T]] : i1, i1, i1, i1, i1, i1, i1, i1
+  %or = sim.string.literal "|"
+  %and = sim.string.literal "&"
+  %and2 = sim.string.literal "&"
+  %ab = sim.string.literal "ab"
+  %abc = sim.string.literal "abc"
+  %0 = sim.string.cmp eq %or, %and : !sim.dstring
+  %1 = sim.string.cmp ne %or, %and : !sim.dstring
+  %2 = sim.string.cmp lt %or, %and : !sim.dstring
+  %3 = sim.string.cmp le %or, %and : !sim.dstring
+  %4 = sim.string.cmp gt %or, %and : !sim.dstring
+  %5 = sim.string.cmp ge %or, %and : !sim.dstring
+  %6 = sim.string.cmp eq %and, %and2 : !sim.dstring
+  %7 = sim.string.cmp lt %ab, %abc : !sim.dstring
+  hw.output %0, %1, %2, %3, %4, %5, %6, %7 : i1, i1, i1, i1, i1, i1, i1, i1
+}
+
+// The same value compares equal; an unknown string is left alone otherwise.
+// CHECK-LABEL: hw.module @string_cmp_same_value
+hw.module @string_cmp_same_value(in %s: !sim.dstring, in %t: !sim.dstring,
+                                 out eq: i1, out lt: i1, out other: i1) {
+  // CHECK-DAG: [[F:%.+]] = hw.constant false
+  // CHECK-DAG: [[T:%.+]] = hw.constant true
+  // CHECK: [[C:%.+]] = sim.string.cmp eq %s, %t : !sim.dstring
+  // CHECK: hw.output [[T]], [[F]], [[C]] : i1, i1, i1
+  %0 = sim.string.cmp eq %s, %s : !sim.dstring
+  %1 = sim.string.cmp lt %s, %s : !sim.dstring
+  %2 = sim.string.cmp eq %s, %t : !sim.dstring
+  hw.output %0, %1, %2 : i1, i1, i1
+}
