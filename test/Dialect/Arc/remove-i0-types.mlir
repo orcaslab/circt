@@ -246,3 +246,23 @@ func.func @ExecuteWithRegion(%arg0: !hw.array<1xi32>) -> !hw.array<1xi32> {
   }
   return %0 : !hw.array<1xi32>
 }
+
+// A branch keeps its successors: the blocks of a region pass their elements.
+// CHECK-LABEL: func.func @BranchWithSuccessors
+// CHECK-SAME: (%arg0: i1, %arg1: i32, %arg2: i32) -> i32
+// CHECK-NEXT:    [[R:%.+]] = arc.execute (%arg0, %arg1, %arg2 : i1, i32, i32) -> (i32) {
+// CHECK-NEXT:    ^bb0([[C:%.+]]: i1, [[A:%.+]]: i32, [[B:%.+]]: i32):
+// CHECK-NEXT:      cf.cond_br [[C]], ^bb1([[A]] : i32), ^bb1([[B]] : i32)
+// CHECK-NEXT:    ^bb1([[X:%.+]]: i32):
+// CHECK-NEXT:      arc.output [[X]] : i32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return [[R]] : i32
+func.func @BranchWithSuccessors(%c: i1, %a: !hw.array<1xi32>, %b: !hw.array<1xi32>) -> !hw.array<1xi32> {
+  %0 = arc.execute (%c, %a, %b : i1, !hw.array<1xi32>, !hw.array<1xi32>) -> (!hw.array<1xi32>) {
+  ^bb0(%cc: i1, %aa: !hw.array<1xi32>, %bb: !hw.array<1xi32>):
+    cf.cond_br %cc, ^bb1(%aa : !hw.array<1xi32>), ^bb1(%bb : !hw.array<1xi32>)
+  ^bb1(%x: !hw.array<1xi32>):
+    arc.output %x : !hw.array<1xi32>
+  }
+  return %0 : !hw.array<1xi32>
+}

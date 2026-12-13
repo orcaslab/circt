@@ -118,7 +118,7 @@ struct ConvertGeneric : public ConversionPattern {
       return success();
     }
 
-    if (op->getNumRegions() == 0) {
+    if (op->getNumRegions() == 0 && op->getNumSuccessors() == 0) {
       auto result =
           convertOpResultTypes(op, flatten(operands), converter, rewriter);
       if (failed(result))
@@ -127,14 +127,16 @@ struct ConvertGeneric : public ConversionPattern {
       return success();
     }
 
-    // An op with regions (e.g. `arc.execute`): the same op with the converted
-    // operands and result types, its regions moved into it with their block
-    // arguments converted. (`convertOpResultTypes` makes an op without
-    // regions, which such an op's verifier refuses.)
+    // An op with regions (e.g. `arc.execute`) or successors (a branch): the
+    // same op with the converted operands and result types, its successors and
+    // its regions moved into it with their block arguments converted.
+    // (`convertOpResultTypes` makes an op without regions or successors, which
+    // such an op's verifier refuses.)
     OperationState state(op->getLoc(), op->getName());
     state.addOperands(flatten(operands));
     state.addTypes(resultTypes);
     state.addAttributes(op->getAttrs());
+    state.addSuccessors(op->getSuccessors());
     for (unsigned i = 0, e = op->getNumRegions(); i < e; ++i)
       state.addRegion();
     Operation *newOp = rewriter.create(state);
