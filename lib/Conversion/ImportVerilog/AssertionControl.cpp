@@ -217,7 +217,10 @@ struct Analysis {
   /// them.
   void walk(const slang::ast::InstanceSymbol &inst, int parent,
             std::string path) {
-    auto *body = getCanonicalBody(inst);
+    // The body converted for the instance: bodies grouped by the instance
+    // deduplication are scanned as their group's representative, whose
+    // statements the specialization refers to.
+    auto *body = context.getDedupRep(getCanonicalBody(inst));
     unsigned index = occurrences.size();
     occurrences.push_back({});
     occurrences[index].inst = &inst;

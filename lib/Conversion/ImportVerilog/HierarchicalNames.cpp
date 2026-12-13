@@ -51,6 +51,11 @@ struct InstBodyVisitor
     if (expr.ref.isViaIfacePort())
       return;
 
+    // A body with an upward reference is not merged with others, nor is a
+    // parameter a hierarchical reference names shared (`InstanceDedup.cpp`).
+    context.noteHierarchicalReference(outermostInstBody, expr.symbol,
+                                      expr.ref.isUpward());
+
     if (isCompileTimeConstant(expr.symbol.kind))
       return;
 
@@ -129,6 +134,35 @@ struct InstBodyVisitor
     hierName = builder.getStringAttr(currentInstBody->parentInstance->name +
                                      llvm::Twine(".") + hierName.getValue());
     collectHierarchicalPaths(outermostInstBody);
+  }
+
+  // Upward references to other symbols, and calls of the functions of modules
+  // that do not belong to this one: a body with one is not merged with others
+  // (see `InstanceDedup.cpp`).
+  void handle(const slang::ast::ArbitrarySymbolExpression &expr) {
+    if (expr.hierRef.target && !expr.hierRef.isViaIfacePort())
+      context.noteHierarchicalReference(
+          outermostModule.as_if<slang::ast::InstanceBodySymbol>(), *expr.symbol,
+          expr.hierRef.isUpward());
+    visitDefault(expr);
+  }
+
+  void handle(const slang::ast::CallExpression &expr) {
+    if (!expr.isSystemCall()) {
+      const auto *callee =
+          std::get<const slang::ast::SubroutineSymbol *>(expr.subroutine);
+      auto *body = outermostModule.as_if<slang::ast::InstanceBodySymbol>();
+      if (auto *scope = callee->getParentScope())
+        if (auto *calleeBody = scope->getContainingInstance();
+            calleeBody && calleeBody != body) {
+          bool within = false;
+          for (auto *b = calleeBody; b && b->parentInstance && !within;
+               b = b->parentInstance->getParentScope()->getContainingInstance())
+            within = b == body;
+          context.noteHierarchicalReference(body, *callee, !within);
+        }
+    }
+    visitDefault(expr);
   }
 
   Context &context;

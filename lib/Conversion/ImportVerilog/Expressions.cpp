@@ -3026,6 +3026,9 @@ Value Context::materializeConstant(const slang::ConstantValue &constant,
 
 slang::ConstantValue
 Context::evaluateConstant(const slang::ast::Expression &expr) {
+  // A parameter that is a port of the module is not a constant here.
+  if (!dedupParams.empty() && readsDedupParam(expr))
+    return {};
   using slang::ast::EvalFlags;
   slang::ast::EvalContext evalContext(
       slang::ast::ASTContext(compilation.getRoot(),

@@ -760,6 +760,90 @@ struct Context {
   /// The specialization of the module body being converted.
   unsigned currentAssertionSpec = 0;
 
+  //===--------------------------------------------------------------------===//
+  // Instance body deduplication (see `InstanceDedup.cpp`)
+  //===--------------------------------------------------------------------===//
+
+  /// An input port of a module that stands for a group of instance bodies,
+  /// through which each instance passes a parameter value that only prints and
+  /// assertions read.
+  struct DedupSlot {
+    /// The port name.
+    std::string name;
+    /// The type of the value.
+    const slang::ast::Type *type = nullptr;
+    /// The parameter of the representative body the port replaces, or null
+    /// for a port forwarded to a child instance.
+    const slang::ast::ParameterSymbol *param = nullptr;
+    /// For a forwarded port: the child instance in the representative body,
+    /// and the port of the child's module it feeds.
+    const slang::ast::InstanceSymbol *child = nullptr;
+    unsigned childSlot = 0;
+  };
+
+  /// A group of instance bodies converted as one module, that of `rep`.
+  struct DedupGroup {
+    const slang::ast::InstanceBodySymbol *rep = nullptr;
+    SmallVector<DedupSlot> slots;
+  };
+
+  /// A body that is a member of a group of more than one body.
+  struct DedupMember {
+    unsigned group;
+    /// The value this body gives each port of the group's module.
+    SmallVector<slang::ConstantValue> slotValues;
+  };
+
+  /// Group the instance bodies that only differ in parameters that only
+  /// prints and assertions read (`ImportVerilogOptions::dedup`).
+  void analyzeInstanceDedup();
+
+  /// Record a hierarchical reference to `target` found in `body`: a parameter
+  /// it names is never shared, and the bodies of an upward one are not
+  /// merged.
+  void noteHierarchicalReference(const slang::ast::InstanceBodySymbol *body,
+                                 const slang::ast::Symbol &target, bool upward);
+
+  /// The body converted for the instances of `body`: the representative of its
+  /// group, or `body` itself.
+  const slang::ast::InstanceBodySymbol *
+  getDedupRep(const slang::ast::InstanceBodySymbol *body) const {
+    auto it = dedupMembers.find(body);
+    return it == dedupMembers.end() ? body : dedupGroups[it->second.group].rep;
+  }
+
+  /// The group whose module `body` is converted for, if `body` represents a
+  /// group of more than one body.
+  const DedupGroup *
+  getDedupGroupOfRep(const slang::ast::InstanceBodySymbol *body) const {
+    auto it = dedupMembers.find(body);
+    if (it == dedupMembers.end() || dedupGroups[it->second.group].rep != body)
+      return nullptr;
+    return &dedupGroups[it->second.group];
+  }
+
+  /// Append the values an instance of `body`, `inst` in the module being
+  /// converted, passes to the ports of its group's module.
+  LogicalResult
+  appendDedupSlotValues(const slang::ast::InstanceSymbol &inst,
+                        const slang::ast::InstanceBodySymbol *body,
+                        SmallVectorImpl<Value> &values, Location loc);
+
+  /// Whether an expression reads a parameter that is a port of the module
+  /// being converted. Such an expression is not a constant.
+  bool readsDedupParam(const slang::ast::Expression &expr) const;
+
+  std::vector<DedupGroup> dedupGroups;
+  DenseMap<const slang::ast::InstanceBodySymbol *, DedupMember> dedupMembers;
+  /// The bodies of upward references, and the targets of all.
+  DenseSet<const slang::ast::InstanceBodySymbol *> dedupHierBodies;
+  DenseSet<const slang::ast::Symbol *> dedupHierTargets;
+  /// While a representative body is converted: its parameters that are ports,
+  /// and the ports it forwards to its child instances.
+  DenseSet<const slang::ast::ValueSymbol *> dedupParams;
+  DenseMap<std::pair<const slang::ast::InstanceSymbol *, unsigned>, Value>
+      dedupForwards;
+
 private:
   /// Helper function to extract the commonalities in lowering of functions and
   /// methods

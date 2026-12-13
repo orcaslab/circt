@@ -167,7 +167,16 @@ struct CLOptions {
   cl::opt<bool> dedup{
       "dedup",
       cl::desc("Merge equivalent modules, including those that only differ "
-               "in constants used by prints and assertions (hw-dedup)"),
+               "in constants used by prints and assertions: instance bodies "
+               "at import (see --import-dedup), modules after the lowering "
+               "(hw-dedup)"),
+      cl::init(true), cl::cat(cat)};
+
+  cl::opt<bool> importDedup{
+      "import-dedup",
+      cl::desc("Convert the instance bodies of a module that only differ in "
+               "parameters that only prints and assertions read as one "
+               "module, which takes their values as ports (with --dedup)"),
       cl::init(true), cl::cat(cat)};
 
   cl::opt<bool> sroa{
@@ -400,6 +409,7 @@ static LogicalResult executeWithSources(MLIRContext *context,
     options.mode = ImportVerilogOptions::Mode::OnlyImport;
   options.debugInfo = opts.debugInfo;
   options.lowerAlwaysAtStarAsComb = opts.lowerAlwaysAtStarAsComb;
+  options.dedup = opts.dedup && opts.importDedup;
 
   options.includeDirs = opts.includeDirs;
   options.includeSystemDirs = opts.includeSystemDirs;

@@ -60,6 +60,13 @@ struct ImportVerilogOptions {
   /// Interpret `always @(*)` as `always_comb`.
   bool lowerAlwaysAtStarAsComb = true;
 
+  /// Convert the instance bodies of a module that only differ in the values
+  /// of parameters that only prints and assertions read (instance names, an
+  /// index in a trace message) as one module, which takes those values as
+  /// input ports named `dedup_const_*`. Slang elaborates a body per parameter
+  /// set; without this, each is converted and lowered on its own.
+  bool dedup = true;
+
   //===--------------------------------------------------------------------===//
   // Include paths
   //===--------------------------------------------------------------------===//

@@ -470,8 +470,10 @@ struct ModuleVisitor : public BaseVisitor {
       return expandInterfaceInstance(instNode);
     }
 
-    auto *moduleLowering =
-        context.convertModuleHeader(body, context.getInstanceSpec(instNode));
+    // Bodies that only differ in parameters that only messages read are
+    // converted once, as the module of their group's representative.
+    auto *moduleLowering = context.convertModuleHeader(
+        context.getDedupRep(body), context.getInstanceSpec(instNode));
     if (!moduleLowering)
       return failure();
     auto module = moduleLowering->op;
@@ -740,6 +742,10 @@ struct ModuleVisitor : public BaseVisitor {
           break;
       inputValues.push_back(hierValue);
     }
+
+    // The values of the parameters the module takes as ports.
+    if (failed(context.appendDedupSlotValues(instNode, body, inputValues, loc)))
+      return failure();
 
     // Check that all input values are non-null before creating the instance.
     for (auto value : inputValues)
@@ -1346,6 +1352,9 @@ LogicalResult Context::convertCompilation() {
     }
   }
 
+  // Group the bodies that only differ in parameters that only messages read.
+  analyzeInstanceDedup();
+
   // Find the assertions the assertion control tasks control, which can
   // specialize module bodies.
   if (failed(analyzeAssertionControl()))
@@ -1653,6 +1662,18 @@ Context::convertModuleHeader(const slang::ast::InstanceBodySymbol *module,
       }
     }
   }
+
+  // The parameters a group of bodies takes as ports, last.
+  if (const auto *group = getDedupGroupOfRep(module)) {
+    for (const auto &slot : group->slots) {
+      auto type = convertType(*slot.type);
+      if (!type)
+        return {};
+      modulePorts.push_back(
+          {builder.getStringAttr(slot.name), type, hw::ModulePort::Input});
+      block->addArgument(type, loc);
+    }
+  }
   auto moduleType = hw::ModuleType::get(getContext(), modulePorts);
 
   // Pick an insertion point for this module according to the source file
@@ -1785,6 +1806,27 @@ Context::convertModuleBody(const slang::ast::InstanceBodySymbol *module,
   auto prevTimeScale = timeScale;
   timeScale = module->getTimeScale().value_or(slang::TimeScale());
   llvm::scope_exit timeScaleGuard([&] { timeScale = prevTimeScale; });
+
+  // The parameters of a group of bodies that are ports: references read the
+  // port, and the ports forwarded to child instances.
+  dedupParams.clear();
+  dedupForwards.clear();
+  llvm::scope_exit dedupGuard([&] {
+    dedupParams.clear();
+    dedupForwards.clear();
+  });
+  if (const auto *group = getDedupGroupOfRep(module)) {
+    auto args =
+        lowering.op.getBody()->getArguments().take_back(group->slots.size());
+    for (auto [index, slot, arg] : llvm::enumerate(group->slots, args)) {
+      if (slot.param) {
+        valueSymbols.insert(slot.param, arg);
+        dedupParams.insert(slot.param);
+      } else {
+        dedupForwards[{slot.child, slot.childSlot}] = arg;
+      }
+    }
+  }
 
   // Collect downward hierarchical names. Such as,
   // module SubA; int x = Top.y; endmodule. The "Top" module is the parent of

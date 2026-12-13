@@ -9,6 +9,7 @@ add_circt_translation_library(CIRCTImportVerilog
   ScanStrings.cpp
   HierarchicalNames.cpp
   ImportVerilog.cpp
+  InstanceDedup.cpp
   Statements.cpp
   Structure.cpp
   Types.cpp
