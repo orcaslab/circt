@@ -200,6 +200,12 @@ def HWDedup : Pass<"hw-dedup", "mlir::ModuleOp"> {
     than modules (such as `sim.func.dpi` declarations emitted once per
     elaborated module), are merged first, and their uses redirected.
 
+    The input ports named `dedup_const*` that nothing reads are removed from
+    the candidates, with the operands their instances passed: ports added
+    for constants only prints and assertions read, by this pass or by a
+    frontend that merged modules before it (ImportVerilog), whose prints were
+    since removed or folded away.
+
     Public modules, modules with parameters, and modules referenced by any
     symbol or inner symbol reference other than an `hw.instance` are left
     untouched. The cost is linear in the size of the IR; hashing and
@@ -220,6 +226,8 @@ def HWDedup : Pass<"hw-dedup", "mlir::ModuleOp"> {
               "Number of input ports added for hoisted constants">,
     Statistic<"numDeclsMerged", "num-decls-merged",
               "Number of declarations merged into an identical declaration">,
+    Statistic<"numPortsRemoved", "num-ports-removed",
+              "Number of unused `dedup_const*` input ports removed">,
   ];
 }
 

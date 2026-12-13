@@ -743,6 +743,7 @@ struct HWDedupPass : public circt::hw::impl::HWDedupBase<HWDedupPass> {
 private:
   void dedupDeclarations();
   bool isCandidate(HWModuleOp module) const;
+  void removeUnusedDedupPorts(ArrayRef<HWModuleOp> modules);
   void processLevel(ArrayRef<HWModuleOp> modules);
   void mergeGroup(ArrayRef<HWModuleOp> group, bool hoist,
                   SmallVectorImpl<HWModuleOp> &reps, bool rebucketed = false);
@@ -954,6 +955,7 @@ void HWDedupPass::runOnOperation() {
     levels[heights.lookup(module)].push_back(module);
 
   for (auto &level : levels) {
+    removeUnusedDedupPorts(level);
     processLevel(level);
     analyses.clear();
   }
@@ -968,8 +970,65 @@ void HWDedupPass::runOnOperation() {
                         [](Operation *op) { op->destroy(); });
   erasedModules.clear();
 
-  if (numModulesMerged == 0 && replacedDecls.empty())
+  if (numModulesMerged == 0 && numPortsRemoved == 0 && replacedDecls.empty())
     markAllAnalysesPreserved();
+}
+
+/// Remove the `dedup_const*` input ports of the candidates of a level that
+/// nothing reads: ports added for constants that only prints and assertions
+/// read, by this pass or by a frontend that merged modules before it
+/// (ImportVerilog), whose prints were since removed or folded away. The
+/// operands the instances passed are erased with them if nothing else uses
+/// them, so that the ports of the parents they came from are left unused in
+/// turn when their level is processed.
+void HWDedupPass::removeUnusedDedupPorts(ArrayRef<HWModuleOp> levelModules) {
+  for (auto module : levelModules) {
+    if (!isCandidate(module))
+      continue;
+    auto *body = module.getBodyBlock();
+    SmallVector<unsigned> unused;
+    BitVector unusedSet(module.getNumInputPorts());
+    for (unsigned idx = 0, e = module.getNumInputPorts(); idx < e; ++idx) {
+      if (module.getInputName(idx).starts_with("dedup_const") &&
+          body->getArgument(idx).use_empty()) {
+        unused.push_back(idx);
+        unusedSet.set(idx);
+      }
+    }
+    if (unused.empty())
+      continue;
+    module.erasePorts(unused, {});
+    body->eraseArguments(unusedSet);
+    numPortsRemoved += unused.size();
+
+    for (auto instOp : instances.lookup(module)) {
+      SmallVector<Value> operands;
+      SmallVector<Attribute> argNames;
+      SmallSetVector<Operation *, 4> dropped;
+      for (auto [idx, data] : llvm::enumerate(
+               llvm::zip(instOp.getInputs(), instOp.getArgNames()))) {
+        auto [operand, argName] = data;
+        if (!unusedSet.test(idx)) {
+          operands.push_back(operand);
+          argNames.push_back(argName);
+        } else if (auto *def = operand.getDefiningOp()) {
+          dropped.insert(def);
+        }
+      }
+      instOp.getInputsMutable().assign(operands);
+      instOp.setArgNamesAttr(ArrayAttr::get(&getContext(), argNames));
+      // The operands' computations, if nothing else uses them.
+      while (!dropped.empty()) {
+        auto *def = dropped.pop_back_val();
+        if (!isOpTriviallyDead(def))
+          continue;
+        for (auto operand : def->getOperands())
+          if (auto *operandDef = operand.getDefiningOp())
+            dropped.insert(operandDef);
+        def->erase();
+      }
+    }
+  }
 }
 
 void HWDedupPass::processLevel(ArrayRef<HWModuleOp> levelModules) {
