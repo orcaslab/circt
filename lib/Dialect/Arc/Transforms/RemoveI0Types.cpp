@@ -118,11 +118,33 @@ struct ConvertGeneric : public ConversionPattern {
       return success();
     }
 
-    auto result =
-        convertOpResultTypes(op, flatten(operands), converter, rewriter);
-    if (failed(result))
-      return failure();
-    rewriter.replaceOp(op, *result);
+    if (op->getNumRegions() == 0) {
+      auto result =
+          convertOpResultTypes(op, flatten(operands), converter, rewriter);
+      if (failed(result))
+        return failure();
+      rewriter.replaceOp(op, *result);
+      return success();
+    }
+
+    // An op with regions (e.g. `arc.execute`): the same op with the converted
+    // operands and result types, its regions moved into it with their block
+    // arguments converted. (`convertOpResultTypes` makes an op without
+    // regions, which such an op's verifier refuses.)
+    OperationState state(op->getLoc(), op->getName());
+    state.addOperands(flatten(operands));
+    state.addTypes(resultTypes);
+    state.addAttributes(op->getAttrs());
+    for (unsigned i = 0, e = op->getNumRegions(); i < e; ++i)
+      state.addRegion();
+    Operation *newOp = rewriter.create(state);
+    for (auto [oldRegion, newRegion] :
+         llvm::zip(op->getRegions(), newOp->getRegions())) {
+      rewriter.inlineRegionBefore(oldRegion, newRegion, newRegion.end());
+      if (failed(rewriter.convertRegionTypes(&newRegion, converter)))
+        return failure();
+    }
+    rewriter.replaceOp(op, newOp->getResults());
     return success();
   }
 };

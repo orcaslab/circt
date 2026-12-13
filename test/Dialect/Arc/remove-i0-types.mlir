@@ -229,3 +229,20 @@ func.func @StateI0(%a: !arc.state<i0>, %b: !arc.state<i32>) {
   arc.state_write %b = %1 : <i32>
   return
 }
+
+// An op with a region keeps it: an `arc.execute` returning and taking arrays
+// of one element returns and takes their elements, its body converted.
+// CHECK-LABEL: func.func @ExecuteWithRegion
+// CHECK-SAME: (%arg0: i32) -> i32
+// CHECK-NEXT:    [[R:%.+]] = arc.execute (%arg0 : i32) -> (i32) {
+// CHECK-NEXT:    ^bb0([[A:%.+]]: i32):
+// CHECK-NEXT:      arc.output [[A]] : i32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    return [[R]] : i32
+func.func @ExecuteWithRegion(%arg0: !hw.array<1xi32>) -> !hw.array<1xi32> {
+  %0 = arc.execute (%arg0 : !hw.array<1xi32>) -> (!hw.array<1xi32>) {
+  ^bb0(%a: !hw.array<1xi32>):
+    arc.output %a : !hw.array<1xi32>
+  }
+  return %0 : !hw.array<1xi32>
+}
