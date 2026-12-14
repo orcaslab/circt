@@ -238,6 +238,30 @@ hw.module @AllowEntryAndWaitToConvergeWithEquivalentBlockArgs(in %a : i42) {
   }
 }
 
+// The wait op branches straight to the block the entry block branches to, and
+// the walk from there must not continue past it (Vortex VX_cta_dispatch's
+// `always @(*)` that ORs into its own variables, once Mem2Reg has forwarded
+// them into block arguments).
+// CHECK-LABEL: @AllowWaitToBranchToEntryMergePoint(
+hw.module @AllowWaitToBranchToEntryMergePoint(in %a : i42) {
+  // CHECK:      llhd.combinational -> i42 {
+  // CHECK-NEXT:   cf.br ^bb1
+  // CHECK-NEXT: ^bb1:
+  // CHECK-NEXT:   cf.br ^bb2
+  // CHECK-NEXT: ^bb2:
+  // CHECK-NEXT:   [[ADD:%.+]] = comb.add %a, %a : i42
+  // CHECK-NEXT:   llhd.yield [[ADD]] : i42
+  // CHECK-NEXT: }
+  %0 = llhd.process -> i42 {
+    cf.br ^bb1
+  ^bb1:
+    cf.br ^bb2(%a : i42)
+  ^bb2(%1: i42):
+    %2 = comb.add %1, %a : i42
+    llhd.wait yield (%2 : i42), (%a : i42), ^bb1
+  }
+}
+
 // CHECK-LABEL: @SkipIfEntryAndWaitConvergeWithSideEffectingOps(
 hw.module @SkipIfEntryAndWaitConvergeWithSideEffectingOps(in %a : i42) {
   // CHECK: llhd.process

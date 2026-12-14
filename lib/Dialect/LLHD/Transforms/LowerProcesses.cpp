@@ -115,15 +115,22 @@ bool Lowering::matchControlFlow() {
   }
 
   // Helper function to skip across empty blocks with only a single successor.
-  auto skipToMergePoint = [&](Block *block) -> std::pair<Block *, ValueRange> {
+  // The walk stops at `stopAt`, the block the entry converges on: the wait op
+  // may branch straight to it.
+  auto skipToMergePoint =
+      [&](Block *block,
+          Block *stopAt = nullptr) -> std::pair<Block *, ValueRange> {
     ValueRange operands;
+    if (block == stopAt)
+      return {block, operands};
     while (auto branchOp = dyn_cast<cf::BranchOp>(block->getTerminator())) {
       if (llvm::any_of(block->without_terminator(),
                        [](auto &op) { return !isMemoryEffectFree(&op); }))
         break;
       block = branchOp.getDest();
       operands = branchOp.getDestOperands();
-      if (std::distance(block->pred_begin(), block->pred_end()) > 1)
+      if (block == stopAt ||
+          std::distance(block->pred_begin(), block->pred_end()) > 1)
         break;
       if (!operands.empty())
         break;
@@ -134,7 +141,8 @@ bool Lowering::matchControlFlow() {
   // Ensure that the entry block and wait op converge on the same block.
   auto &entry = processOp.getBody().front();
   auto [entryMergeBlock, entryMergeArgs] = skipToMergePoint(&entry);
-  auto [waitMergeBlock, waitMergeArgs] = skipToMergePoint(waitOp.getDest());
+  auto [waitMergeBlock, waitMergeArgs] =
+      skipToMergePoint(waitOp.getDest(), entryMergeBlock);
   if (entryMergeBlock != waitMergeBlock) {
     LLVM_DEBUG(llvm::dbgs()
                << "Skipping process " << processOp.getLoc()
