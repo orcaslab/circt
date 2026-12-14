@@ -541,3 +541,53 @@ hw.module @WholeAndParts(in %d : !hw.array<2xi8>) {
   llhd.assign %e1, %c2_i8 : i8
   llhd.assign %a, %d : !hw.array<2xi8>
 }
+
+// Assignments to the elements and bit slices of a net combine into one
+// assignment of the whole net, like drives of a signal.
+// CHECK-LABEL: @NetElements
+hw.module @NetElements(in %u0: i8, in %u1: i8, in %u2: i4, in %u3: i4, in %e: i1, out q: !hw.array<2xi8>, out p: i8) {
+  %false = hw.constant false
+  %true = hw.constant true
+  %c0_i3 = hw.constant 0 : i3
+  %c4_i3 = hw.constant 4 : i3
+  // CHECK: %r = llhd.net wire
+  // CHECK-NEXT: [[ARR:%.+]] = hw.array_create %u1, %u0
+  // CHECK-NEXT: llhd.assign_net %r, [[ARR]] : !hw.array<2xi8>
+  %r = llhd.net wire : <!hw.array<2xi8>>
+  %r0 = llhd.net.array_get %r[%false] : <!hw.array<2xi8>>
+  %r1 = llhd.net.array_get %r[%true] : <!hw.array<2xi8>>
+  llhd.assign_net %r0, %u0 : i8
+  llhd.assign_net %r1, %u1 : i8
+  // CHECK: %w = llhd.net wire
+  // CHECK-NEXT: [[CAT:%.+]] = comb.concat %u3, %u2
+  // CHECK-NEXT: llhd.assign_net %w, [[CAT]] if %e : i8
+  %w = llhd.net wire : <i8>
+  %w0 = llhd.net.extract %w from %c0_i3 : <i8> -> <i4>
+  %w1 = llhd.net.extract %w from %c4_i3 : <i8> -> <i4>
+  llhd.assign_net %w0, %u2 if %e : i4
+  llhd.assign_net %w1, %u3 if %e : i4
+  // CHECK-NOT: llhd.net.array_get
+  // CHECK-NOT: llhd.net.extract
+  %q = llhd.prb_net %r : !hw.array<2xi8>
+  %p = llhd.prb_net %w : i8
+  hw.output %q, %p : !hw.array<2xi8>, i8
+}
+
+// The undriven elements of a net hold what its kind gives an undriven net:
+// high impedance, zero in two-valued logic.
+// CHECK-LABEL: @NetPartlyDriven
+hw.module @NetPartlyDriven(in %u0: i8, out q: !hw.array<2xi8>) {
+  %false = hw.constant false
+  // CHECK: %r = llhd.net wire
+  // CHECK-NEXT: [[R0:%.+]] = hw.array_create %u0
+  // CHECK-NEXT: [[ARR:%.+]] = hw.array_concat [[R1:%.+]], [[R0]]
+  // CHECK-NEXT: llhd.assign_net %r, [[ARR]] : !hw.array<2xi8>
+  // CHECK: [[ZERO:%.+]] = hw.aggregate_constant [0 : i8, 0 : i8]
+  // CHECK: [[R1]] = hw.array_slice [[ZERO]][%true]
+  // CHECK-NOT: llhd.net.array_get
+  %r = llhd.net wire : <!hw.array<2xi8>>
+  %r0 = llhd.net.array_get %r[%false] : <!hw.array<2xi8>>
+  llhd.assign_net %r0, %u0 : i8
+  %q = llhd.prb_net %r : !hw.array<2xi8>
+  hw.output %q : !hw.array<2xi8>
+}

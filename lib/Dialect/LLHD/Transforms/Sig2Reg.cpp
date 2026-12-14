@@ -339,10 +339,16 @@ bool Sig2RegPass::promote(Operation *op) {
     case NetKind::WOr:
       break;
     default:
-      LLVM_DEBUG(llvm::dbgs()
-                 << "- Skipping " << *op << " (unsupported net kind)\n");
-      ++numSkipped;
-      return false;
+      // Other kinds resolve a high-impedance drive to a pull or a held value,
+      // which the driven value alone would lose; undriven, such a net holds
+      // what its kind gives it.
+      if (llvm::any_of(op->getUsers(),
+                       [](Operation *user) { return isa<DriveLikeOp>(user); })) {
+        LLVM_DEBUG(llvm::dbgs()
+                   << "- Skipping " << *op << " (unsupported net kind)\n");
+        ++numSkipped;
+        return false;
+      }
     }
   }
 
@@ -421,8 +427,13 @@ bool Sig2RegPass::promote(Operation *op) {
       value = DelayOp::create(builder, drive.getLoc(), value, drive.getTime());
     }
   } else {
-    if (signalOp)
+    // An undriven net holds what its kind gives it.
+    if (signalOp) {
       value = signalOp.getInit();
+    } else {
+      OpBuilder builder(op);
+      value = netOp.createUndrivenValue(builder);
+    }
     if (!value) {
       LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
                               << " (undriven with no initializer)\n");

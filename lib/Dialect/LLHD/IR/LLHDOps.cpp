@@ -265,6 +265,19 @@ void NetOp::getAsmResultNames(OpAsmSetValueNameFn setNameFn) {
     setNameFn(getResult(), *getName());
 }
 
+Value NetOp::createUndrivenValue(OpBuilder &builder) {
+  auto type = cast<NetType>(getType()).getNestedType();
+  auto width = hw::getBitWidth(type);
+  if (width < 0)
+    return {};
+  auto kind = getKind();
+  auto bits = kind == NetKind::Tri1 || kind == NetKind::Supply1
+                  ? APInt::getAllOnes(width)
+                  : APInt::getZero(width);
+  Value value = hw::ConstantOp::create(builder, getLoc(), bits);
+  return builder.createOrFold<hw::BitcastOp>(getLoc(), type, value);
+}
+
 //===----------------------------------------------------------------------===//
 // SigExtractOp
 //===----------------------------------------------------------------------===//

@@ -204,6 +204,13 @@ def NetOp : LLHDOp<"net", [
     `` custom<ImplicitSSAName>($name) $kind attr-dict
     `:` type($result)
   }];
+  let extraClassDeclaration = [{
+    /// Create the value the net holds where nothing drives it, in two-valued
+    /// logic: high impedance (z) is zero, the pull-up of a `tri1` or
+    /// `supply1` net all ones (IEEE 1800-2017 § 6.6). Null if the net's type
+    /// has no bit width.
+    ::mlir::Value createUndrivenValue(::mlir::OpBuilder &builder);
+  }];
 }
 
 def ProbeOp : LLHDOp<"prb", [

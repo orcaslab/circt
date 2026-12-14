@@ -356,10 +356,17 @@ hw.module @SkipNetPullKind(in %a : i42, out o : i42) {
   hw.output %p : i42
 }
 
-// CHECK-LABEL: hw.module @SkipUndrivenNet
-hw.module @SkipUndrivenNet(out o : i42) {
-  // CHECK: llhd.net
+// An undriven net holds high impedance, zero in two-valued logic, or all ones
+// with the pull-up of a tri1 or supply1 net.
+// CHECK-LABEL: hw.module @PromoteUndrivenNet
+hw.module @PromoteUndrivenNet(out o : i42, out p : i42) {
+  // CHECK-NOT: llhd.net
+  // CHECK-DAG: [[ZERO:%.+]] = hw.constant 0 : i42
+  // CHECK-DAG: [[ONES:%.+]] = hw.constant -1 : i42
+  // CHECK: hw.output [[ZERO]], [[ONES]]
   %x = llhd.net wire : <i42>
   %p = llhd.prb_net %x : i42
-  hw.output %p : i42
+  %y = llhd.net tri1 : <i42>
+  %q = llhd.prb_net %y : i42
+  hw.output %p, %q : i42, i42
 }

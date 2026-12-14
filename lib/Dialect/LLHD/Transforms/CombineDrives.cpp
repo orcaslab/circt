@@ -31,11 +31,25 @@ using llvm::SmallMapVector;
 using llvm::SmallSetVector;
 using llvm::SpecificBumpPtrAllocator;
 
+/// The type of the value a signal or a net holds.
+static Type getNestedType(Type type) {
+  if (auto netType = dyn_cast<NetType>(type))
+    return netType.getNestedType();
+  return cast<RefType>(type).getNestedType();
+}
+
+/// Whether an op projects a signal or a net into a slice or a field of it.
+static bool isProjection(Operation *op) {
+  return isa<SigExtractOp, SigArraySliceOp, SigArrayGetOp, SigStructExtractOp,
+             NetExtractOp, NetArraySliceOp, NetArrayGetOp, NetStructExtractOp>(
+      op);
+}
+
 /// Determine the number of elements in a type. This returns the number of bits
 /// in an integer, the number of elements in an array, or the number of fields
 /// in a struct. Returns zero for everything else.
 static unsigned getLength(Type type) {
-  return TypeSwitch<Type, unsigned>(cast<RefType>(type).getNestedType())
+  return TypeSwitch<Type, unsigned>(getNestedType(type))
       .Case<IntegerType>([](auto type) { return type.getWidth(); })
       .Case<hw::ArrayType>([](auto type) { return type.getNumElements(); })
       .Case<hw::StructType>([](auto type) { return type.getElements().size(); })
@@ -211,27 +225,19 @@ SignalSlice ModuleContext::traceProjection(Value value) {
 /// Uncached version of `traceProjection`.
 SignalSlice ModuleContext::traceProjectionImpl(Value value) {
   // Handle reprojection operations like `llhd.sig.extract` and
-  // `llhd.sig.array_slice`. These don't descend into a specific subfield of the
-  // input aggregate. Instead, they adjust the offset and length of the slice of
-  // bits or elements targeted by the input aggregate.
-  if (auto op = value.getDefiningOp<SigExtractOp>()) {
-    auto slice = traceProjection(op.getInput());
+  // `llhd.sig.array_slice`, and their net equivalents. These don't descend into
+  // a specific subfield of the input aggregate. Instead, they adjust the offset
+  // and length of the slice of bits or elements targeted by the input
+  // aggregate. Every projection takes its input as the first operand, and a
+  // low bit, low index, or index as the second.
+  auto *defOp = value.getDefiningOp();
+  if (isa_and_nonnull<SigExtractOp, SigArraySliceOp, NetExtractOp,
+                      NetArraySliceOp>(defOp)) {
+    auto slice = traceProjection(defOp->getOperand(0));
     if (!slice)
       return {};
     IntegerAttr offsetAttr;
-    if (!matchPattern(op.getLowBit(), m_Constant(&offsetAttr)))
-      return {};
-    slice.offset += offsetAttr.getValue().getZExtValue();
-    slice.length = getLength(value.getType());
-    return slice;
-  }
-
-  if (auto op = value.getDefiningOp<SigArraySliceOp>()) {
-    auto slice = traceProjection(op.getInput());
-    if (!slice)
-      return {};
-    IntegerAttr offsetAttr;
-    if (!matchPattern(op.getLowIndex(), m_Constant(&offsetAttr)))
+    if (!matchPattern(defOp->getOperand(1), m_Constant(&offsetAttr)))
       return {};
     slice.offset += offsetAttr.getValue().getZExtValue();
     slice.length = getLength(value.getType());
@@ -239,14 +245,15 @@ SignalSlice ModuleContext::traceProjectionImpl(Value value) {
   }
 
   // Handle proper field projections like `llhd.sig.struct_extract` and
-  // `llhd.sig.array_get`. These descend into one specific subfield of the input
-  // aggregate and return a new handle for that specific subsignal.
-  if (auto op = value.getDefiningOp<SigArrayGetOp>()) {
-    auto input = traceProjection(op.getInput());
+  // `llhd.sig.array_get`, and their net equivalents. These descend into one
+  // specific subfield of the input aggregate and return a new handle for that
+  // specific subsignal.
+  if (isa_and_nonnull<SigArrayGetOp, NetArrayGetOp>(defOp)) {
+    auto input = traceProjection(defOp->getOperand(0));
     if (!input)
       return {};
     IntegerAttr indexAttr;
-    if (!matchPattern(op.getIndex(), m_Constant(&indexAttr)))
+    if (!matchPattern(defOp->getOperand(1), m_Constant(&indexAttr)))
       return {};
     unsigned offset = input.offset + indexAttr.getValue().getZExtValue();
     SignalSlice slice;
@@ -255,15 +262,17 @@ SignalSlice ModuleContext::traceProjectionImpl(Value value) {
     return slice;
   }
 
-  if (auto op = value.getDefiningOp<SigStructExtractOp>()) {
-    auto input = traceProjection(op.getInput());
+  if (isa_and_nonnull<SigStructExtractOp, NetStructExtractOp>(defOp)) {
+    auto inputValue = defOp->getOperand(0);
+    auto input = traceProjection(inputValue);
     if (!input)
       return {};
-    auto type = cast<RefType>(op.getInput().getType()).getNestedType();
+    auto field = defOp->getAttrOfType<StringAttr>("field");
+    auto type = getNestedType(inputValue.getType());
     if (auto structType = hw::type_dyn_cast<hw::StructType>(type)) {
       assert(input.offset == 0);
       assert(input.length == structType.getElements().size());
-      unsigned index = *structType.getFieldIndex(op.getFieldAttr());
+      unsigned index = *structType.getFieldIndex(field);
       SignalSlice slice;
       slice.signal = internSignal(value, input.signal, index);
       slice.length = getLength(value.getType());
@@ -272,7 +281,7 @@ SignalSlice ModuleContext::traceProjectionImpl(Value value) {
       auto unionType = hw::type_cast<hw::UnionType>(type);
       assert(input.offset == 0);
       assert(input.length == unionType.getElements().size());
-      unsigned index = *unionType.getFieldIndex(op.getFieldAttr());
+      unsigned index = *unionType.getFieldIndex(field);
       SignalSlice slice;
       slice.signal = internSignal(value, input.signal, index);
       slice.length = getLength(value.getType());
@@ -369,12 +378,11 @@ void ModuleContext::aggregateDrives(Signal &signal) {
   while (!worklist.empty() && !hasUnknownUses) {
     auto value = worklist.pop_back_val();
     for (auto *user : value.getUsers()) {
-      if (isa<ProbeOp>(user))
+      if (isa<ProbeLikeOp>(user))
         continue;
       if (isa<DriveLikeOp>(user) && knownDrives.contains(user))
         continue;
-      if (isa<SigExtractOp, SigStructExtractOp, SigArrayGetOp, SigArraySliceOp>(
-              user)) {
+      if (isProjection(user)) {
         worklist.insert(user->getResult(0));
         continue;
       }
@@ -444,11 +452,9 @@ bool ModuleContext::isOnlyDrivenBy(
     auto value = worklist.pop_back_val();
     for (auto &use : value.getUses()) {
       auto *user = use.getOwner();
-      if (isa<ProbeOp>(user) || knownDrives.contains(user))
+      if (isa<ProbeLikeOp>(user) || knownDrives.contains(user))
         continue;
-      if (isa<SigExtractOp, SigStructExtractOp, SigArrayGetOp, SigArraySliceOp>(
-              user) &&
-          use.getOperandNumber() == 0) {
+      if (isProjection(user) && use.getOperandNumber() == 0) {
         worklist.push_back(user->getResult(0));
         continue;
       }
@@ -470,7 +476,7 @@ bool ModuleContext::isOnlyDrivenBy(
 void ModuleContext::addDefaultDriveSlices(
     Signal &signal, SmallVectorImpl<DriveSlice> &slices,
     const SmallPtrSetImpl<Operation *> &knownDrives) {
-  auto type = cast<RefType>(signal.value.getType()).getNestedType();
+  auto type = getNestedType(signal.value.getType());
 
   // Sort the slices such that we can find gaps easily.
   llvm::sort(slices, [](auto &a, auto &b) { return a.offset < b.offset; });
@@ -531,24 +537,32 @@ void ModuleContext::addDefaultDriveSlices(
   // For nested signals, walk up to the root `llhd.sig` and descend back down,
   // extracting the subfield from the root's initial value. This is only valid
   // if nothing else may drive the signal; such a drive would compete with the
-  // gap fillers we create here.
+  // gap fillers we create here. A net has no initial value: its gaps hold what
+  // its kind gives an undriven net.
   if (signal.parent && !isOnlyDrivenBy(signal, knownDrives))
     return;
   SmallVector<Signal *> chain;
   for (auto *s = &signal; s; s = s->parent)
     chain.push_back(s);
   auto signalOp = chain.back()->value.getDefiningOp<SignalOp>();
-  if (!signalOp)
+  auto netOp = chain.back()->value.getDefiningOp<NetOp>();
+  if (!signalOp && !netOp)
     return;
 
   // Create drives with the default value for the gaps we've filled in.
   ImplicitLocOpBuilder builder(signal.value.getLoc(),
                                signal.value.getContext());
   builder.setInsertionPointAfterValue(signal.value);
-  // A signal without an initial value may hold any value where it is never
-  // driven: zero is one.
-  Value defaultValue = signalOp.getInit();
-  if (!defaultValue) {
+  Value defaultValue;
+  if (netOp) {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointAfterValue(netOp);
+    defaultValue = netOp.createUndrivenValue(builder);
+    if (!defaultValue)
+      return;
+  } else if (!(defaultValue = signalOp.getInit())) {
+    // A signal without an initial value may hold any value where it is never
+    // driven: zero is one.
     auto type = cast<RefType>(signalOp.getType()).getNestedType();
     auto width = hw::getBitWidth(type);
     if (width <= 0)
@@ -627,7 +641,7 @@ void ModuleContext::addDefaultDriveSlices(
 void ModuleContext::aggregateDriveSlices(Signal &signal, Value driveDelay,
                                          Value driveEnable,
                                          ArrayRef<DriveSlice> slices) {
-  auto type = cast<RefType>(signal.value.getType()).getNestedType();
+  auto type = getNestedType(signal.value.getType());
 
   // Check whether the slices are consecutive and non-overlapping. Unions
   // require a single slice where the index indicates the union variant.
@@ -760,10 +774,13 @@ void ModuleContext::aggregateDriveSlices(Signal &signal, Value driveDelay,
     }
   }
 
-  // Create the single drive with the aggregate result.
+  // Create the single drive with the aggregate result. A net is assigned
+  // without delay: its drives are all `llhd.assign_net`.
   assert(result);
   DriveLikeOp driveOp;
-  if (driveDelay)
+  if (isa<NetType>(signal.value.getType()))
+    driveOp = AssignNetOp::create(builder, signal.value, result, driveEnable);
+  else if (driveDelay)
     driveOp =
         DriveOp::create(builder, signal.value, result, driveDelay, driveEnable);
   else
@@ -796,10 +813,9 @@ void CombineDrivesPass::runOnOperation() {
                           << getOperation().getModuleNameAttr() << "\n");
   ModuleContext context(getOperation());
 
-  // Take note of all projection operations.
+  // Take note of all projection operations into signals and nets.
   for (auto &op : *context.moduleOp.getBodyBlock())
-    if (isa<SigExtractOp, SigArraySliceOp, SigArrayGetOp, SigStructExtractOp>(
-            &op))
+    if (isProjection(&op))
       context.traceProjection(op.getResult(0));
 
   // Aggregate drives to these projections.
