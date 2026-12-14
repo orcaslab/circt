@@ -112,6 +112,16 @@ on:
         required: false
         type: boolean
         default: false
+      run_clang_tidy:
+        description: "Run clang-tidy over the changed lines (Linux only). Requires run_tests (for the build) and an exact-release cmake_c_compiler (clang-X.Y.Z), which provides the matching clang-tidy."
+        required: false
+        type: boolean
+        default: false
+      allow_failure:
+        description: "Report failures of this build without failing the workflow run."
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       runner:
@@ -165,10 +175,21 @@ on:
         required: false
         type: boolean
         default: false
+      run_clang_tidy:
+        description: "Run clang-tidy over the changed lines (Linux only). Requires run_tests (for the build) and an exact-release cmake_c_compiler (clang-X.Y.Z), which provides the matching clang-tidy."
+        required: false
+        type: boolean
+        default: false
+      allow_failure:
+        description: "Report failures of this build without failing the calling workflow run."
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build-test-and-install:
     runs-on: ${{ inputs.runner }}
+    continue-on-error: ${{ inputs.allow_failure }}
     permissions:
       contents: write # Upload assets to release.
     steps:
@@ -231,14 +252,52 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           COMPILER="${{ steps.canonicalize.outputs.cmake_c_compiler }}"
-          if [[ "$COMPILER" =~ ^clang-([0-9]+)$ ]]; then
+          # The apt packages providing the compiler.
+          COMPILER_PACKAGES=("$COMPILER")
+          # Only an exact release comes with a matching clang-tidy.
+          CLANG_TIDY=
+          if [[ "$COMPILER" =~ ^clang-([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            # clang-X.Y.Z is that LLVM release, from its release tarball.
+            # Extract just the needed tools.
+            VERSION="${BASH_REMATCH[1]}"
+            MAJOR="${VERSION%%.*}"
+            # The sha256 of LLVM-<version>-Linux-X64.tar.zst, per known release.
+            case "$VERSION" in
+              23.1.5) SHA256=c3107384835f788768f614db610e87fba7077f125ca950eb02a78bab0a308065 ;;
+              *) echo "no known sha256 for LLVM $VERSION, add it here"; exit 1 ;;
+            esac
+            NAME="LLVM-$VERSION-Linux-X64"
+            LLVM_DIR="/opt/llvm-$VERSION"
+            # Download and check the hash.
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$NAME.tar.zst" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-$VERSION/$NAME.tar.zst"
+            echo "$SHA256  $RUNNER_TEMP/$NAME.tar.zst" | sha256sum -c -
+            sudo mkdir -p "$LLVM_DIR"
+            # Manually invoke zstd to set options needed.
+            zstd -dc --long=31 "$RUNNER_TEMP/$NAME.tar.zst" | \
+              sudo tar -x -C "$LLVM_DIR" --strip-components=1 \
+                "$NAME/bin/clang-$MAJOR" "$NAME/bin/clang" "$NAME/bin/clang++" \
+                "$NAME/bin/clang-tidy" "$NAME/bin/clang-scan-deps" \
+                "$NAME/bin/lld" "$NAME/bin/ld.lld" \
+                "$NAME/lib/clang/$MAJOR/include"
+            rm "$RUNNER_TEMP/$NAME.tar.zst"
+            sudo ln -s "$LLVM_DIR/bin/clang" "/usr/local/bin/clang-$VERSION"
+            sudo ln -s "$LLVM_DIR/bin/clang++" "/usr/local/bin/clang++-$VERSION"
+            CLANG_TIDY="$LLVM_DIR/bin/clang-tidy"
+            COMPILER_PACKAGES=()
+          elif [[ "$COMPILER" =~ ^clang-([0-9]+)$ ]]; then
             wget https://apt.llvm.org/llvm.sh
             chmod +x llvm.sh
             sudo ./llvm.sh "${BASH_REMATCH[1]}"
           fi
 
           sudo apt-get update
-          sudo apt-get install "$COMPILER" iverilog libsystemc-dev ninja-build valgrind z3 lld
+          sudo apt-get install "${COMPILER_PACKAGES[@]}" iverilog libsystemc-dev ninja-build valgrind z3 lld
+          if [[ "${{ inputs.run_clang_tidy }}" == "true" && -z "$CLANG_TIDY" ]]; then
+            echo "run_clang_tidy requires an exact-release cmake_c_compiler (clang-X.Y.Z), got '$COMPILER'"
+            exit 1
+          fi
+          echo clang_tidy="$CLANG_TIDY" >> "$GITHUB_OUTPUT"
           echo cmake="-DLLVM_ENABLE_Z3_SOLVER=ON -DLLVM_ENABLE_LLD=ON" >> "$GITHUB_OUTPUT"
       - name: Restore Verilator Cache (Linux)
         if: inputs.run_integration_tests && runner.os == 'Linux'
@@ -437,6 +496,47 @@ jobs:
         run: |
           ${{ steps.setup-windows.outputs.setup }}
           ninja -C build check-circt check-circt-unit circt-doc
+      # Run clang-tidy when enabled and Linux.
+      # Needs the build for generated headers; still runs if tests failed.
+      - name: clang-tidy (changed lines)
+        if: ${{ !cancelled() && inputs.run_clang_tidy && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          # (Same base selection as the sanity-check job)
+          if [ -n "${{ github.base_ref }}" ]; then
+            git fetch --no-recurse-submodules origin "${{ github.base_ref }}"
+            DIFF_COMMIT="origin/${{ github.base_ref }}"
+          else
+            DIFF_COMMIT="HEAD^"
+          fi
+          # Skip code this build never compiles: clang-tidy won't know the right flags.
+          # ESI runtime and circt-standalone are separate CMake projects.
+          # Verilator compiles the integration test and circt-rtl-sim drivers.
+          # The rest need an option or dependency this build doesn't enable.
+          TIDY_EXCLUDE=(
+            ':(exclude)lib/Dialect/ESI/runtime'
+            ':(exclude)examples/circt-standalone'
+            ':(exclude)integration_test'
+            ':(exclude)tools/circt-rtl-sim/driver.cpp'
+            ':(exclude)lib/Bindings/Tcl'                            # CIRCT_BINDINGS_TCL_ENABLED
+            ':(exclude)lib/Dialect/Arc/Runtime/FSTTraceEncoder.cpp' # CIRCT_LIBFST_ENABLED
+            ':(exclude)lib/Scheduling/CPSATSchedulers.cpp'          # OR-Tools
+            ':(exclude)lib/Scheduling/LPSchedulers.cpp'             # OR-Tools
+          )
+          # On tidy failure, print here and to step summary.
+          if ! git diff -U0 "$DIFF_COMMIT...HEAD" -- . "${TIDY_EXCLUDE[@]}" | \
+              python3 llvm/clang-tools-extra/clang-tidy/tool/clang-tidy-diff.py \
+                -clang-tidy-binary ${{ steps.setup-linux.outputs.clang_tidy }} -path build -p1 -j"$(nproc)" -quiet \
+                -warnings-as-errors='*' > clang-tidy.log 2>&1; then
+            {
+              echo "## clang-tidy (changed lines)"
+              echo '```'
+              cat clang-tidy.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            cat clang-tidy.log
+            exit 1
+          fi
       - name: Integration Test CIRCT
         if: inputs.run_integration_tests
         run: |

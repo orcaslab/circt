@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Promote LLHD signals to SSA values.
+// Promote LLHD signals and nets to SSA values.
 //
 //===----------------------------------------------------------------------===//
 
@@ -33,13 +33,13 @@ using namespace mlir;
 using namespace circt;
 using namespace llhd;
 
-/// Keep the SV attributes of a promoted signal, e.g. `(* ram_style *)` or
-/// `(* use_dsp *)`, which would otherwise disappear with it: a register that
-/// holds the signal's value takes them over, and any other value is passed
-/// through a wire of the signal's name that carries them.
-static Value keepAttributes(llhd::SignalOp sigOp, Value value,
+/// Keep the SV attributes of a promoted signal or net, e.g. `(* ram_style *)`
+/// or `(* use_dsp *)`, which would otherwise disappear with it: a register that
+/// holds its value takes them over, and any other value is passed through a
+/// wire of its name that carries them.
+static Value keepAttributes(Operation *declOp, Value value,
                             OpBuilder &builder) {
-  auto svAttrs = sv::getSVAttributes(sigOp);
+  auto svAttrs = sv::getSVAttributes(declOp);
   if (!svAttrs || svAttrs.empty())
     return value;
   if (auto *defOp = value.getDefiningOp();
@@ -48,8 +48,11 @@ static Value keepAttributes(llhd::SignalOp sigOp, Value value,
         defOp, llvm::to_vector(svAttrs.getAsRange<sv::SVAttributeAttr>()));
     return value;
   }
-  auto wire =
-      hw::WireOp::create(builder, sigOp.getLoc(), value, sigOp.getNameAttr());
+  auto name = TypeSwitch<Operation *, StringAttr>(declOp)
+                  .Case<llhd::SignalOp, llhd::NetOp>(
+                      [](auto op) { return op.getNameAttr(); })
+                  .Default([](auto) { return StringAttr(); });
+  auto wire = hw::WireOp::create(builder, declOp->getLoc(), value, name);
   sv::setSVAttributes(wire, svAttrs);
   return wire;
 }
@@ -287,46 +290,76 @@ static LogicalResult foldInitialDrive(llhd::SignalOp sigOp) {
 namespace {
 struct Sig2RegPass : public llhd::impl::Sig2RegPassBase<Sig2RegPass> {
   void runOnOperation() override;
-  bool promote(SignalOp op);
-  SmallVector<SignalOp> signalsToErase;
+  bool promote(Operation *op);
+  SmallVector<Operation *> signalsToErase;
 };
 } // namespace
 
 void Sig2RegPass::runOnOperation() {
   LLVM_DEBUG(llvm::dbgs() << "Promoting signals to values in "
                           << getOperation().getModuleName() << "\n");
-  for (auto op : llvm::make_early_inc_range(getOperation().getOps<SignalOp>())) {
+  // The promoters erase the users of a signal (probes, drives, projections),
+  // which may follow it in the block, so collect the signals and nets first.
+  SmallVector<Operation *> candidates;
+  for (auto &op : getOperation().getOps())
+    if (isa<SignalOp, NetOp>(op))
+      candidates.push_back(&op);
+  for (auto *op : candidates) {
     // A register array or aggregate preset an `initial` block fills is folded
     // into the register first; then a signal with a single whole-value drive,
     // whose probes may go through static projections, is rebuilt from the
-    // driven value; anything else goes to the plain promoter.
-    (void)foldInitialDrive(op);
-    if (succeeded(promoteSingleWholeDrive(op))) {
-      ++numPromoted;
-      continue;
+    // driven value; anything else, and every net, goes to the plain promoter.
+    if (auto sigOp = dyn_cast<SignalOp>(op)) {
+      (void)foldInitialDrive(sigOp);
+      if (succeeded(promoteSingleWholeDrive(sigOp))) {
+        ++numPromoted;
+        continue;
+      }
     }
     (void)promote(op);
   }
-  for (auto op : signalsToErase)
-    op.erase();
+  for (auto *op : signalsToErase)
+    op->erase();
   signalsToErase.clear();
 }
 
-bool Sig2RegPass::promote(SignalOp op) {
+bool Sig2RegPass::promote(Operation *op) {
+  auto signalOp = dyn_cast<SignalOp>(op);
+  auto netOp = dyn_cast<NetOp>(op);
+
+  // Not all net kinds are safe to promote with a single driver
+  if (netOp) {
+    switch (netOp.getKind()) {
+    case NetKind::Tri:
+    case NetKind::TriAnd:
+    case NetKind::TriOr:
+    case NetKind::UWire:
+    case NetKind::Wire:
+    case NetKind::WAnd:
+    case NetKind::WOr:
+      break;
+    default:
+      LLVM_DEBUG(llvm::dbgs()
+                 << "- Skipping " << *op << " (unsupported net kind)\n");
+      ++numSkipped;
+      return false;
+    }
+  }
+
   // Find the single drive, and check if there are any probes or multiple drives
   // of this signal. Bail on unknown users.
   DriveLikeOp drive;
   bool multipleDrives = false;
   bool anyProbe = false;
   for (auto *user : op->getUsers()) {
-    if (isa<ProbeOp>(user)) {
+    if (isa<ProbeLikeOp>(user)) {
       anyProbe = true;
       continue;
     }
 
     if (auto driveOp = dyn_cast<DriveLikeOp>(user)) {
       if (driveOp->getBlock() != op->getBlock()) {
-        LLVM_DEBUG(llvm::dbgs() << "- Skipping " << op
+        LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
                                 << " (driven from different block)\n");
         ++numSkipped;
         return false;
@@ -338,7 +371,7 @@ bool Sig2RegPass::promote(SignalOp op) {
     }
 
     // Unknown user.
-    LLVM_DEBUG(llvm::dbgs() << "- Skipping " << op << " (unsupported user "
+    LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op << " (unsupported user "
                             << user->getName() << ")\n");
     ++numSkipped;
     return false;
@@ -346,7 +379,7 @@ bool Sig2RegPass::promote(SignalOp op) {
 
   // Remove unprobed signals.
   if (!anyProbe) {
-    LLVM_DEBUG(llvm::dbgs() << "- Removing unprobed " << op << "\n");
+    LLVM_DEBUG(llvm::dbgs() << "- Removing unprobed " << *op << "\n");
     ++numUnused;
     SmallPtrSet<Operation *, 8> erased;
     for (auto *user : llvm::make_early_inc_range(op->getUsers()))
@@ -359,14 +392,15 @@ bool Sig2RegPass::promote(SignalOp op) {
   // If there are multiple drives, we cannot come up with a clean replacement
   // value.
   if (multipleDrives) {
-    LLVM_DEBUG(llvm::dbgs() << "- Skipping " << op << " (multiple drives)\n");
+    LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op << " (multiple drives)\n");
     ++numSkipped;
     return false;
   }
 
   // We can't promote conditional drives.
   if (drive && drive.getEnable()) {
-    LLVM_DEBUG(llvm::dbgs() << "- Skipping " << op << " (conditional drive)\n");
+    LLVM_DEBUG(llvm::dbgs()
+               << "- Skipping " << *op << " (conditional drive)\n");
     ++numSkipped;
     return false;
   }
@@ -376,28 +410,22 @@ bool Sig2RegPass::promote(SignalOp op) {
   if (drive) {
     value = drive.getValue();
     if (drive.getTime()) {
-      if (op.getInit()) {
+      if (signalOp && signalOp.getInit()) {
         LLVM_DEBUG(llvm::dbgs()
-                   << "- Skipping " << op
+                   << "- Skipping " << *op
                    << " (delayed drive to signal with initializer)\n");
         ++numSkipped;
         return false;
       }
-      TimeAttr delay;
-      if (!matchPattern(drive.getTime(), m_Constant(&delay))) {
-        LLVM_DEBUG(llvm::dbgs()
-                   << "- Skipping " << op << " (non-constant drive delay)\n");
-        ++numSkipped;
-        return false;
-      }
       OpBuilder builder(drive);
-      value = DelayOp::create(builder, drive.getLoc(), value, delay);
+      value = DelayOp::create(builder, drive.getLoc(), value, drive.getTime());
     }
   } else {
-    value = op.getInit();
+    if (signalOp)
+      value = signalOp.getInit();
     if (!value) {
-      LLVM_DEBUG(llvm::dbgs()
-                 << "- Skipping " << op << " (undriven with no initializer)\n");
+      LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
+                              << " (undriven with no initializer)\n");
       ++numSkipped;
       return false;
     }
@@ -405,7 +433,7 @@ bool Sig2RegPass::promote(SignalOp op) {
     // The signal captures its initial value once. Only a constant initializer
     // is guaranteed to equal the signal's value at all times.
     if (!matchPattern(value, m_Constant())) {
-      LLVM_DEBUG(llvm::dbgs() << "- Skipping " << op
+      LLVM_DEBUG(llvm::dbgs() << "- Skipping " << *op
                               << " (undriven with non-constant initializer)\n");
       ++numSkipped;
       return false;
@@ -415,7 +443,7 @@ bool Sig2RegPass::promote(SignalOp op) {
   // Replace all probes with this value, and remove all users, which are only
   // probes and drives at this point.
   LLVM_DEBUG({
-    llvm::dbgs() << "- Replacing " << op << " with ";
+    llvm::dbgs() << "- Replacing " << *op << " with ";
     value.printAsOperand(llvm::dbgs(), OpPrintingFlags());
     llvm::dbgs() << "\n";
   });
@@ -429,8 +457,8 @@ bool Sig2RegPass::promote(SignalOp op) {
   }
   SmallPtrSet<Operation *, 8> erased;
   for (auto *user : llvm::make_early_inc_range(op->getUsers())) {
-    if (auto probeOp = dyn_cast<ProbeOp>(user))
-      probeOp.replaceAllUsesWith(value);
+    if (isa<ProbeLikeOp>(user))
+      user->getResult(0).replaceAllUsesWith(value);
     if (erased.insert(user).second)
       user->erase();
   }

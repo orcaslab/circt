@@ -14,16 +14,16 @@
 // LOWER: hw.instance "lut_ext" @lut_4x8({{.*}}) -> (R0_data: i8){{$}}
 
 // SIM-LABEL: hw.module private @block_4x8
-// SIM: %Memory = sv.reg {sv.attributes = [#sv.attribute<"ram_style" = "\22block\22">]}
+// SIM: %Memory = sv.var {sv.attributes = [#sv.attribute<"ram_style" = "\22block\22">]}
 // SIM-LABEL: hw.module private @lut_4x8
-// SIM: %Memory = sv.reg {sv.attributes = [#sv.attribute<"ram_style" = "\22distributed\22">]}
+// SIM: %Memory = sv.var {sv.attributes = [#sv.attribute<"ram_style" = "\22distributed\22">]}
 
 // The Vivado workaround adds `rw_addr_collision` to a registered-read memory
 // with several ports, without dropping the `ram_style` the design chose.
 // VIVADO-LABEL: hw.module private @block_4x8
-// VIVADO: %Memory = sv.reg {sv.attributes = [#sv.attribute<"ram_style" = "\22block\22">, #sv.attribute<"rw_addr_collision" = "\22yes\22">]}
+// VIVADO: %Memory = sv.var {sv.attributes = [#sv.attribute<"ram_style" = "\22block\22">, #sv.attribute<"rw_addr_collision" = "\22yes\22">]}
 // VIVADO-LABEL: hw.module private @lut_4x8
-// VIVADO: %Memory = sv.reg {sv.attributes = [#sv.attribute<"ram_style" = "\22distributed\22">, #sv.attribute<"rw_addr_collision" = "\22yes\22">]}
+// VIVADO: %Memory = sv.var {sv.attributes = [#sv.attribute<"ram_style" = "\22distributed\22">, #sv.attribute<"rw_addr_collision" = "\22yes\22">]}
 
 hw.module @Memories(in %clk : !seq.clock, in %addr : i2, in %data : i8, in %we : i1, out a : i8, out b : i8, out c : i8) {
   %true = hw.constant true

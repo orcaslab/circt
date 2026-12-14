@@ -661,8 +661,6 @@ void ModuleContext::aggregateDriveSlices(Signal &signal, Value driveDelay,
   // If we get here we cover the entire signal. If we already have a single
   // drive, simply mark that as this signal's single drive. Otherwise we have to
   // do some actual work.
-  // A drive of a union field is a length-0 slice; a drive of the whole union
-  // has a non-zero length and, like any other whole-value drive, is used as is.
   if (slices.size() == 1 && slices[0].length != 0 && slices[0].op) {
     signal.completeDrives.push_back(slices[0].op);
     return;

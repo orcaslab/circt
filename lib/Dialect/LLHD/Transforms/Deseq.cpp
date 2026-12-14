@@ -1559,7 +1559,7 @@ Value Deseq::materializeProjection(OpBuilder &builder, Location loc,
 /// a non-constant value would be inferred from a signal initializer.
 static LogicalResult inferRegisterPreset(seq::FirRegOp regOp,
                                          DriveInfo &drive) {
-  auto sigOp = drive.op.getSignal().getDefiningOp<SignalOp>();
+  auto sigOp = drive.op.getDriven().getDefiningOp<SignalOp>();
   SmallVector<std::pair<DriveLikeOp, IntegerAttr>> constantDrives;
 
   // Check if a drive happens at the same time as the register drive. Immediate
@@ -1578,10 +1578,10 @@ static LogicalResult inferRegisterPreset(seq::FirRegOp regOp,
   };
 
   // Find other unconditional concurrent constant drivers on the signal.
-  for (auto &use : drive.op.getSignal().getUses()) {
+  for (auto &use : drive.op.getDriven().getUses()) {
     auto driveUser = dyn_cast<DriveLikeOp>(use.getOwner());
     if (!driveUser || driveUser == drive.op ||
-        use != driveUser.getSignalMutable()[0])
+        use != driveUser.getDrivenMutable()[0])
       continue;
 
     bool isSameBlock = driveUser->getBlock() == drive.op->getBlock();
@@ -1619,7 +1619,7 @@ static LogicalResult inferRegisterPreset(seq::FirRegOp regOp,
   } else if (!sigOp) {
     // A part of a signal (a field, an element, a bit range): its share of the
     // signal's constant initializer.
-    preset = getInitBits(drive.op.getSignal());
+    preset = getInitBits(drive.op.getDriven());
   }
 
   if (preset)
@@ -1751,7 +1751,7 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
           matchPattern(drive.op.getTime(), m_Constant(&attr)) &&
           attr.getTime() == 0 && attr.getDelta() == 1) {
         auto assignOp =
-            AssignOp::create(builder, drive.op.getLoc(), drive.op.getSignal(),
+            AssignOp::create(builder, drive.op.getLoc(), drive.op.getDriven(),
                              drive.op.getValue(), Value{});
         drive.op.erase();
         drive.op = assignOp;
@@ -1792,15 +1792,15 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
   // which also considers constant drives concurrent with the register's.
   StringAttr name;
   IntegerAttr preset;
-  if (auto sigOp = drive.op.getSignal().getDefiningOp<llhd::SignalOp>())
+  if (auto sigOp = drive.op.getDriven().getDefiningOp<llhd::SignalOp>())
     name = sigOp.getNameAttr();
-  if (!isa<IntegerType>(cast<llhd::RefType>(drive.op.getSignal().getType()).getNestedType()))
-    preset = getInitBits(drive.op.getSignal());
+  if (!isa<IntegerType>(cast<llhd::RefType>(drive.op.getDriven().getType()).getNestedType()))
+    preset = getInitBits(drive.op.getDriven());
 
   // The register holds the signal, or a part of it the process drives (one
   // `always` block per bit of a vector): it is named after the signal and
   // carries the signal's synthesis attributes.
-  Value root = drive.op.getSignal();
+  Value root = drive.op.getDriven();
   while (auto *op = root.getDefiningOp()) {
     if (!isa<SigExtractOp, SigArrayGetOp, SigArraySliceOp, SigStructExtractOp>(
             op))
@@ -1867,7 +1867,7 @@ LogicalResult Deseq::implementRegister(DriveInfo &drive) {
       matchPattern(drive.op.getTime(), m_Constant(&attr)) &&
       attr.getTime() == 0 && attr.getDelta() == 1) {
     auto assignOp =
-        AssignOp::create(builder, drive.op.getLoc(), drive.op.getSignal(),
+        AssignOp::create(builder, drive.op.getLoc(), drive.op.getDriven(),
                          drive.op.getValue(), Value{});
     drive.op.erase();
     drive.op = assignOp;

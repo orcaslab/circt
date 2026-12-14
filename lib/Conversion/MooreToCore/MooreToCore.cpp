@@ -480,6 +480,8 @@ struct InstanceOpConversion : public OpConversionPattern<InstanceOp> {
         op.getInputs(), op.getInputNamesAttr(), op.getOutputNamesAttr(), params,
         /*InnerSymbol*/ nullptr,
         /*doNotPrint*/ nullptr);
+    if (ArrayAttr svAttrs = sv::getSVAttributes(op))
+      sv::setSVAttributes(instOp, svAttrs);
 
     // Replace uses chain and erase the original op.
     op.replaceAllUsesWith(instOp.getResults());
@@ -510,6 +512,11 @@ static void getValuesToObserve(Region *region,
       if (!hw::isHWValueType(refType.getNestedType()))
         return {};
       return llhd::ProbeOp::create(rewriter, loc, value);
+    }
+    if (auto netType = dyn_cast<llhd::NetType>(type)) {
+      if (!hw::isHWValueType(netType.getNestedType()))
+        return {};
+      return llhd::ProbeNetOp::create(rewriter, loc, value);
     }
     if (!hw::isHWValueType(type))
       return {};
@@ -1300,44 +1307,16 @@ struct NetOpConversion : public OpConversionPattern<NetOp> {
     if (!resultType)
       return rewriter.notifyMatchFailure(loc, "invalid net type");
 
-    auto elementType = cast<llhd::RefType>(resultType).getNestedType();
-    int64_t width = hw::getBitWidth(elementType);
-    if (width == -1)
-      return failure();
+    auto kind = llhd::symbolizeNetKind(stringifyNetKind(op.getKind()));
+    auto net = rewriter.replaceOpWithNewOp<llhd::NetOp>(
+        op, resultType, op.getNameAttr(), *kind);
 
-    auto init =
-        createInitialValue(op.getKind(), rewriter, loc, width, elementType);
-    auto signal = rewriter.replaceOpWithNewOp<llhd::SignalOp>(
-        op, resultType, op.getNameAttr(), init);
     if (auto svAttrs = sv::getSVAttributes(op))
-      sv::setSVAttributes(signal, svAttrs);
-
-    if (auto assignedValue = adaptor.getAssignment()) {
-      llhd::AssignOp::create(rewriter, loc, signal, assignedValue, Value{});
-    }
+      sv::setSVAttributes(net, svAttrs);
+    if (auto assignedValue = adaptor.getAssignment())
+      llhd::AssignNetOp::create(rewriter, loc, net, assignedValue, Value{});
 
     return success();
-  }
-
-  static mlir::Value createInitialValue(NetKind kind,
-                                        ConversionPatternRewriter &rewriter,
-                                        Location loc, int64_t width,
-                                        Type elementType) {
-    // TODO: Once the core dialects support four-valued integers, this code
-    // will additionally need to generate an all-X value for four-valued nets.
-    //
-    // If no driver is connected to a net, its value shall be high-impedance (z)
-    // unless the net is a trireg, in which case it shall hold the previously
-    // driven value.
-    //
-    // See IEEE 1800-2017 § 6.6 "Net types".
-    auto theInt = [&] {
-      if (kind == NetKind::Supply1 || kind == NetKind::Tri1)
-        return APInt::getAllOnes(width);
-      return APInt::getZero(width);
-    }();
-    auto theConst = hw::ConstantOp::create(rewriter, loc, theInt);
-    return rewriter.createOrFold<hw::BitcastOp>(loc, elementType, theConst);
   }
 };
 
@@ -1580,11 +1559,9 @@ struct ExtractRefOpConversion : public OpConversionPattern<ExtractRefOp> {
                   ConversionPatternRewriter &rewriter) const override {
     // TODO: properly handle out-of-bounds accesses
     Type resultType = typeConverter->convertType(op.getResult().getType());
-    auto inputRefType = dyn_cast<llhd::RefType>(adaptor.getInput().getType());
-    if (!inputRefType)
-      return op.emitOpError(
-          "extracts from a net which is not currently supported");
-    auto inputType = inputRefType.getNestedType();
+    bool isNet = isa<llhd::NetType>(adaptor.getInput().getType());
+    auto inputType =
+        cast<llhd::WrapperType>(adaptor.getInput().getType()).getNestedType();
 
     if (auto intType = dyn_cast<IntegerType>(inputType)) {
       int64_t width = hw::getBitWidth(inputType);
@@ -1595,8 +1572,12 @@ struct ExtractRefOpConversion : public OpConversionPattern<ExtractRefOp> {
           rewriter, op.getLoc(),
           rewriter.getIntegerType(llvm::Log2_64_Ceil(width)),
           adaptor.getLowBit());
-      rewriter.replaceOpWithNewOp<llhd::SigExtractOp>(
-          op, resultType, adaptor.getInput(), lowBit);
+      if (isNet)
+        rewriter.replaceOpWithNewOp<llhd::NetExtractOp>(
+            op, resultType, adaptor.getInput(), lowBit);
+      else
+        rewriter.replaceOpWithNewOp<llhd::SigExtractOp>(
+            op, resultType, adaptor.getInput(), lowBit);
       return success();
     }
 
@@ -1609,14 +1590,22 @@ struct ExtractRefOpConversion : public OpConversionPattern<ExtractRefOp> {
       // If the result type is not the same as the array's element type, then
       // it has to be a slice.
       if (arrType.getElementType() !=
-          cast<llhd::RefType>(resultType).getNestedType()) {
-        rewriter.replaceOpWithNewOp<llhd::SigArraySliceOp>(
-            op, resultType, adaptor.getInput(), lowBit);
+          cast<llhd::WrapperType>(resultType).getNestedType()) {
+        if (isNet)
+          rewriter.replaceOpWithNewOp<llhd::NetArraySliceOp>(
+              op, resultType, adaptor.getInput(), lowBit);
+        else
+          rewriter.replaceOpWithNewOp<llhd::SigArraySliceOp>(
+              op, resultType, adaptor.getInput(), lowBit);
         return success();
       }
 
-      rewriter.replaceOpWithNewOp<llhd::SigArrayGetOp>(op, adaptor.getInput(),
-                                                       lowBit);
+      if (isNet)
+        rewriter.replaceOpWithNewOp<llhd::NetArrayGetOp>(op, adaptor.getInput(),
+                                                         lowBit);
+      else
+        rewriter.replaceOpWithNewOp<llhd::SigArrayGetOp>(op, adaptor.getInput(),
+                                                         lowBit);
       return success();
     }
 
@@ -1672,11 +1661,34 @@ struct DynExtractRefOpConversion : public OpConversionPattern<DynExtractRefOp> {
                   ConversionPatternRewriter &rewriter) const override {
     // TODO: properly handle out-of-bounds accesses
     Type resultType = typeConverter->convertType(op.getResult().getType());
-    auto inputRefType = dyn_cast<llhd::RefType>(adaptor.getInput().getType());
-    if (!inputRefType)
-      return op.emitOpError(
-          "extracts from a net which is not currently supported");
-    auto inputType = inputRefType.getNestedType();
+    bool isNet = isa<llhd::NetType>(adaptor.getInput().getType());
+    auto inputType =
+        cast<llhd::WrapperType>(adaptor.getInput().getType()).getNestedType();
+    Value input = adaptor.getInput();
+    if (isa<hw::StructType>(inputType)) {
+      SmallVector<StringAttr> path;
+      Type leafType = inputType;
+      while (auto structTy = dyn_cast<hw::StructType>(leafType)) {
+        auto el = structTy.getElements();
+        if (el.size() != 1)
+          return rewriter.notifyMatchFailure(
+              op, "dynamic extract from multi-field struct");
+        path.push_back(el.front().name);
+        leafType = el.front().type;
+      }
+      if (!isa<IntegerType>(leafType))
+        return rewriter.notifyMatchFailure(
+            op, "dynamic extract from struct with non-integer field");
+      for (StringAttr name : path) {
+        if (isNet)
+          input = llhd::NetStructExtractOp::create(rewriter, op.getLoc(), input,
+                                                   name);
+        else
+          input = llhd::SigStructExtractOp::create(rewriter, op.getLoc(), input,
+                                                   name);
+      }
+      inputType = leafType;
+    }
 
     if (auto intType = dyn_cast<IntegerType>(inputType)) {
       int64_t width = hw::getBitWidth(inputType);
@@ -1686,8 +1698,12 @@ struct DynExtractRefOpConversion : public OpConversionPattern<DynExtractRefOp> {
       Value amount =
           adjustIntegerWidth(rewriter, adaptor.getLowBit(),
                              llvm::Log2_64_Ceil(width), op->getLoc());
-      rewriter.replaceOpWithNewOp<llhd::SigExtractOp>(
-          op, resultType, adaptor.getInput(), amount);
+      if (isNet)
+        rewriter.replaceOpWithNewOp<llhd::NetExtractOp>(op, resultType, input,
+                                                        amount);
+      else
+        rewriter.replaceOpWithNewOp<llhd::SigExtractOp>(op, resultType, input,
+                                                        amount);
       return success();
     }
 
@@ -1696,16 +1712,24 @@ struct DynExtractRefOpConversion : public OpConversionPattern<DynExtractRefOp> {
           rewriter, adaptor.getLowBit(),
           llvm::Log2_64_Ceil(arrType.getNumElements()), op->getLoc());
 
-      auto resultNestedType = cast<llhd::RefType>(resultType).getNestedType();
+      auto resultNestedType =
+          cast<llhd::WrapperType>(resultType).getNestedType();
       bool isSingleElementExtract =
           arrType.getElementType() == resultNestedType;
 
-      if (isSingleElementExtract)
-        rewriter.replaceOpWithNewOp<llhd::SigArrayGetOp>(op, adaptor.getInput(),
-                                                         idx);
-      else
-        rewriter.replaceOpWithNewOp<llhd::SigArraySliceOp>(
-            op, resultType, adaptor.getInput(), idx);
+      if (isSingleElementExtract) {
+        if (isNet)
+          rewriter.replaceOpWithNewOp<llhd::NetArrayGetOp>(op, input, idx);
+        else
+          rewriter.replaceOpWithNewOp<llhd::SigArrayGetOp>(op, input, idx);
+      } else {
+        if (isNet)
+          rewriter.replaceOpWithNewOp<llhd::NetArraySliceOp>(op, resultType,
+                                                             input, idx);
+        else
+          rewriter.replaceOpWithNewOp<llhd::SigArraySliceOp>(op, resultType,
+                                                             input, idx);
+      }
 
       return success();
     }
@@ -1759,8 +1783,12 @@ struct StructExtractRefOpConversion
   LogicalResult
   matchAndRewrite(StructExtractRefOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    rewriter.replaceOpWithNewOp<llhd::SigStructExtractOp>(
-        op, adaptor.getInput(), adaptor.getFieldNameAttr());
+    if (isa<llhd::NetType>(adaptor.getInput().getType()))
+      rewriter.replaceOpWithNewOp<llhd::NetStructExtractOp>(
+          op, adaptor.getInput(), adaptor.getFieldNameAttr());
+    else
+      rewriter.replaceOpWithNewOp<llhd::SigStructExtractOp>(
+          op, adaptor.getInput(), adaptor.getFieldNameAttr());
     return success();
   }
 };
@@ -1797,8 +1825,12 @@ struct UnionExtractRefOpConversion
   LogicalResult
   matchAndRewrite(UnionExtractRefOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    rewriter.replaceOpWithNewOp<llhd::SigStructExtractOp>(
-        op, adaptor.getInput(), adaptor.getFieldNameAttr());
+    if (isa<llhd::NetType>(adaptor.getInput().getType()))
+      rewriter.replaceOpWithNewOp<llhd::NetStructExtractOp>(
+          op, adaptor.getInput(), adaptor.getFieldNameAttr());
+    else
+      rewriter.replaceOpWithNewOp<llhd::SigStructExtractOp>(
+          op, adaptor.getInput(), adaptor.getFieldNameAttr());
     return success();
   }
 };
@@ -2398,10 +2430,13 @@ struct HWInstanceOpConversion : public OpConversionPattern<hw::InstanceOp> {
     if (typeConverter->convertTypes(op.getResultTypes(), convResTypes).failed())
       return failure();
 
-    rewriter.replaceOpWithNewOp<hw::InstanceOp>(
-        op, convResTypes, op.getInstanceName(), op.getModuleName(),
-        adaptor.getOperands(), op.getArgNames(), op.getResultNames(),
-        op.getParameters(), /*InnerSymbol*/ nullptr);
+    ArrayAttr svAttrs = sv::getSVAttributes(op);
+    auto newInst = rewriter.replaceOpWithNewOp<hw::InstanceOp>(
+        op, convResTypes, op.getInstanceNameAttr(), op.getModuleNameAttr(),
+        adaptor.getOperands(), op.getArgNamesAttr(), op.getResultNamesAttr(),
+        op.getParametersAttr(), op.getInnerSymAttr(), op.getDoNotPrintAttr());
+    if (svAttrs)
+      sv::setSVAttributes(newInst, svAttrs);
 
     return success();
   }
@@ -2709,8 +2744,15 @@ struct AssignOpConversion : public OpConversionPattern<OpTy> {
         delay = adaptor.getDelay();
       }
 
-      rewriter.replaceOpWithNewOp<llhd::DriveOp>(
-          op, adaptor.getDst(), adaptor.getSrc(), delay, Value{});
+      if (isa<llhd::NetType>(adaptor.getDst().getType())) {
+        auto delayed = llhd::DelayOp::create(rewriter, op->getLoc(),
+                                             adaptor.getSrc(), delay);
+        rewriter.replaceOpWithNewOp<llhd::AssignNetOp>(op, adaptor.getDst(),
+                                                       delayed, Value{});
+      } else {
+        rewriter.replaceOpWithNewOp<llhd::DriveOp>(
+            op, adaptor.getDst(), adaptor.getSrc(), delay, Value{});
+      }
       return success();
     }
   }

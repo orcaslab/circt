@@ -87,7 +87,7 @@ static bool isDebugSink(Operation *op) {
              sim::ClockedTerminateOp, sim::PauseOp, sim::ClockedPauseOp,
              verif::AssertOp, verif::AssumeOp, verif::CoverOp,
              verif::ClockedAssertOp, verif::ClockedAssumeOp,
-             verif::ClockedCoverOp, verif::PrintOp>(op);
+             verif::ClockedCoverOp>(op);
 }
 
 /// Whether an operation without regions is known to have no effects other than

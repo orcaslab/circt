@@ -10,6 +10,7 @@
 #include "circt/Dialect/HW/HWOps.h"
 #include "circt/Dialect/HW/HWPasses.h"
 #include "circt/Dialect/HW/HWTypes.h"
+#include "circt/Dialect/Seq/SeqOps.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/APInt.h"
@@ -356,9 +357,11 @@ struct HWStructCreateOpConversion : OpConversionPattern<hw::StructCreateOp> {
   LogicalResult
   matchAndRewrite(hw::StructCreateOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Lower struct_create to comb.concat. The first field occupies the MSBs, so
-    // we concatenate fields in order (comb.concat places first operand at MSB).
-    rewriter.replaceOpWithNewOp<comb::ConcatOp>(op, adaptor.getInput());
+    // Lower struct_create to comb.concat (folding single-field and empty
+    // structs). The first field occupies the MSBs, so we concatenate fields in
+    // order (comb.concat places first operand at MSB).
+    rewriter.replaceOp(op, rewriter.createOrFold<comb::ConcatOp>(
+                               op.getLoc(), adaptor.getInput()));
     return success();
   }
 };
@@ -408,38 +411,6 @@ struct HWStructExtractOpConversion : OpConversionPattern<hw::StructExtractOp> {
   }
 };
 
-/// The bit offset and width of each field of a struct: the first field
-/// occupies the MSBs.
-static SmallVector<std::pair<int64_t, int64_t>>
-getStructFieldBits(hw::StructType structType) {
-  SmallVector<std::pair<int64_t, int64_t>> bits;
-  int64_t offset = hw::getBitWidth(structType);
-  for (auto &element : structType.getElements()) {
-    int64_t width = hw::getBitWidth(element.type);
-    offset -= width;
-    bits.push_back({offset, width});
-  }
-  return bits;
-}
-
-struct HWStructExplodeOpConversion : OpConversionPattern<hw::StructExplodeOp> {
-  using OpConversionPattern<hw::StructExplodeOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(hw::StructExplodeOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto structType = cast<hw::StructType>(op.getInput().getType());
-    if (hw::getBitWidth(structType) < 0)
-      return rewriter.notifyMatchFailure(op.getLoc(), "unknown struct width");
-    SmallVector<Value> fields;
-    for (auto [offset, width] : getStructFieldBits(structType))
-      fields.push_back(rewriter.createOrFold<comb::ExtractOp>(
-          op.getLoc(), adaptor.getInput(), offset, width));
-    rewriter.replaceOp(op, fields);
-    return success();
-  }
-};
-
 struct HWStructInjectOpConversion : OpConversionPattern<hw::StructInjectOp> {
   using OpConversionPattern<hw::StructInjectOp>::OpConversionPattern;
 
@@ -481,6 +452,47 @@ struct HWStructInjectOpConversion : OpConversionPattern<hw::StructInjectOp> {
     return success();
   }
 };
+} // namespace
+
+/// Compute the bit offset of each field of a struct, counted from the LSB. The
+/// first field occupies the MSBs.
+static SmallVector<int64_t> getStructFieldOffsets(hw::StructType structType) {
+  SmallVector<int64_t> offsets;
+  int64_t offset = hw::getBitWidth(structType);
+  assert(offset >= 0 && "must be failed before if field width is unknown");
+
+  for (auto field : structType.getElements()) {
+    int64_t fieldWidth = hw::getBitWidth(field.type);
+    assert(fieldWidth >= 0 &&
+           "must be failed before if field width is unknown");
+    offset -= fieldWidth;
+    offsets.push_back(offset);
+  }
+  return offsets;
+}
+
+namespace {
+struct HWStructExplodeOpConversion : OpConversionPattern<hw::StructExplodeOp> {
+  using OpConversionPattern<hw::StructExplodeOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(hw::StructExplodeOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto structType = cast<hw::StructType>(op.getInput().getType());
+    if (hw::getBitWidth(structType) < 0)
+      return rewriter.notifyMatchFailure(op.getLoc(), "unknown struct width");
+
+    // Extract every field using comb.extract.
+    SmallVector<Value> fields;
+    for (auto [field, offset] :
+         llvm::zip(structType.getElements(), getStructFieldOffsets(structType)))
+      fields.push_back(rewriter.createOrFold<comb::ExtractOp>(
+          op.getLoc(), adaptor.getInput(), offset,
+          hw::getBitWidth(field.type)));
+    rewriter.replaceOp(op, fields);
+    return success();
+  }
+};
 
 struct BitcastOpConversion : OpConversionPattern<hw::BitcastOp> {
   using OpConversionPattern<hw::BitcastOp>::OpConversionPattern;
@@ -508,15 +520,21 @@ struct BitcastOpConversion : OpConversionPattern<hw::BitcastOp> {
   }
 };
 
-struct MuxOpConversion : OpConversionPattern<comb::MuxOp> {
-  using OpConversionPattern<comb::MuxOp>::OpConversionPattern;
+/// Recreate an op with legalized operand and result types.
+/// All attributes and properties are preserved.
+template <typename OpTy>
+struct TypeConversionPattern : OpConversionPattern<OpTy> {
+  using OpConversionPattern<OpTy>::OpConversionPattern;
+  using OpAdaptor = typename OpConversionPattern<OpTy>::OpAdaptor;
 
   LogicalResult
-  matchAndRewrite(comb::MuxOp op, OpAdaptor adaptor,
+  matchAndRewrite(OpTy op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // Re-create Mux with legalized types.
-    rewriter.replaceOpWithNewOp<comb::MuxOp>(
-        op, adaptor.getCond(), adaptor.getTrueValue(), adaptor.getFalseValue());
+    auto newOp = convertOpResultTypes(op, adaptor.getOperands(),
+                                      *this->getTypeConverter(), rewriter);
+    if (failed(newOp))
+      return failure();
+    rewriter.replaceOp(op, (*newOp)->getResults());
     return success();
   }
 };
@@ -575,10 +593,12 @@ static void populateHWAggregateToCombOpConversionPatterns(
       HWArrayCreateLikeOpConversion<hw::ArrayConcatOp>,
       HWAggregateConstantOpConversion, HWArraySliceOpConversion,
       HWArrayInjectOpConversion, HWStructCreateOpConversion,
-      HWStructExtractOpConversion, HWStructExplodeOpConversion,
-      HWStructInjectOpConversion, HWUnionCreateOpConversion,
-      HWUnionExtractOpConversion, BitcastOpConversion, MuxOpConversion>(
-      typeConverter, patterns.getContext());
+      HWStructExtractOpConversion, HWStructInjectOpConversion,
+      HWStructExplodeOpConversion, HWUnionCreateOpConversion,
+      HWUnionExtractOpConversion, BitcastOpConversion,
+      TypeConversionPattern<comb::MuxOp>, TypeConversionPattern<seq::FirRegOp>,
+      TypeConversionPattern<seq::CompRegOp>>(typeConverter,
+                                             patterns.getContext());
 }
 
 namespace {
@@ -595,7 +615,7 @@ void HWAggregateToCombPass::runOnOperation() {
   target.addIllegalOp<hw::ArrayGetOp, hw::ArrayCreateOp, hw::ArrayConcatOp,
                       hw::AggregateConstantOp, hw::ArrayInjectOp,
                       hw::ArraySliceOp, hw::StructCreateOp, hw::StructExtractOp,
-                      hw::StructExplodeOp, hw::StructInjectOp,
+                      hw::StructInjectOp, hw::StructExplodeOp,
                       hw::UnionCreateOp, hw::UnionExtractOp>();
   target.addLegalDialect<hw::HWDialect, comb::CombDialect>();
 
@@ -603,8 +623,13 @@ void HWAggregateToCombPass::runOnOperation() {
   AggregateTypeConverter typeConverter;
   populateHWAggregateToCombOpConversionPatterns(patterns, typeConverter);
 
-  target.addDynamicallyLegalOp<comb::MuxOp, hw::BitcastOp>(
+  target.addDynamicallyLegalOp<comb::MuxOp, hw::BitcastOp, seq::FirRegOp>(
       [&typeConverter](auto op) { return typeConverter.isLegal(op); });
+  // NOTE: CompRegs with an seq.initial value are not lowered for now.
+  target.addDynamicallyLegalOp<seq::CompRegOp>(
+      [&typeConverter](seq::CompRegOp op) {
+        return op.getInitialValue() || typeConverter.isLegal(op.getOperation());
+      });
 
   if (failed(mlir::applyPartialConversion(getOperation(), target,
                                           std::move(patterns))))

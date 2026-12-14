@@ -552,6 +552,8 @@ static void addProcessLowering(OpPassManager &pm, bool sroa,
     modulePM.addPass(mlir::createSROA());
   modulePM.addPass(llhd::createMem2RegPass());
   modulePM.addPass(llhd::createHoistSignalsPass());
+  modulePM.addPass(llhd::createHoistNetsPass());
+  modulePM.addPass(mlir::createCSEPass());
   // Clocked processes may contain counted loops (e.g. resetting all elements
   // of an array register); Deseq needs them unrolled.
   modulePM.addPass(unrollLoops());

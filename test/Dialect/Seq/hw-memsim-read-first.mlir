@@ -15,11 +15,11 @@ hw.generator.schema @FIRRTLMem, "FIRRTL_Memory", ["depth", "numReadPorts", "numW
 // block RAM does. No address is registered. The data of a disabled read
 // holds, unless zeros are asked for: then the registered enable selects zero.
 // ZERO-LABEL: hw.module private @ReadFirst(
-// ZERO:         %Memory = sv.reg
+// ZERO:         %Memory = sv.var
 // ZERO-NEXT:    [[ELEMENT:%.+]] = sv.array_index_inout %Memory[%R0_addr]
 // ZERO-NEXT:    [[DATA:%.+]] = sv.read_inout [[ELEMENT]]
-// ZERO-NEXT:    %_R0_data_d0 = sv.reg
-// ZERO-NEXT:    %_R0_data_en_d0 = sv.reg
+// ZERO-NEXT:    %_R0_data_d0 = sv.var
+// ZERO-NEXT:    %_R0_data_en_d0 = sv.var
 // ZERO-NEXT:    sv.always posedge %R0_clk {
 // ZERO-NEXT:      sv.if %R0_en {
 // ZERO-NEXT:        sv.passign %_R0_data_d0, [[DATA]]
@@ -33,10 +33,10 @@ hw.generator.schema @FIRRTLMem, "FIRRTL_Memory", ["depth", "numReadPorts", "numW
 // ZERO:         hw.output [[OUT]]
 // CHECK-LABEL: hw.module private @ReadFirst(
 // CHECK-NOT:     _R0_addr_d0
-// CHECK:         %Memory = sv.reg
+// CHECK:         %Memory = sv.var
 // CHECK-NEXT:    [[ELEMENT:%.+]] = sv.array_index_inout %Memory[%R0_addr]
 // CHECK-NEXT:    [[DATA:%.+]] = sv.read_inout [[ELEMENT]]
-// CHECK-NEXT:    %_R0_data_d0 = sv.reg
+// CHECK-NEXT:    %_R0_data_d0 = sv.var
 // CHECK-NEXT:    sv.always posedge %R0_clk {
 // CHECK-NEXT:      sv.if %R0_en {
 // CHECK-NEXT:        sv.passign %_R0_data_d0, [[DATA]]

@@ -35,15 +35,15 @@ interface gen_bus;
 endinterface
 
 // Generate indices must resolve to separate elements, with inout members
-// passed as references so both reads and writes reach the connected net.
+// passed as net handles so both reads and writes reach the connected net.
 // GEN-LABEL: moore.module private @gen_child(
-// GEN-SAME: in %intfs_0_base : !moore.ref<l1>, in %intfs_1_base : !moore.ref<l1>
+// GEN-SAME: in %intfs_0_base : !moore.net<l1>, in %intfs_1_base : !moore.net<l1>
 // GEN: %[[X0:.*]] = moore.extract %x from 0 : l2 -> l1
-// GEN: moore.assign %intfs_0_base, %[[X0]] : ref<l1>
-// GEN: moore.read %intfs_0_base : ref<l1>
+// GEN: moore.assign %intfs_0_base, %[[X0]] : net<l1>
+// GEN: moore.read %intfs_0_base : net<l1>
 // GEN: %[[X1:.*]] = moore.extract %x from 1 : l2 -> l1
-// GEN: moore.assign %intfs_1_base, %[[X1]] : ref<l1>
-// GEN: moore.read %intfs_1_base : ref<l1>
+// GEN: moore.assign %intfs_1_base, %[[X1]] : net<l1>
+// GEN: moore.read %intfs_1_base : net<l1>
 module gen_child(gen_bus.bidir intfs[2], input logic [1:0] x,
                  output logic [1:0] y);
   for (genvar i = 0; i < 2; i++) begin : g
@@ -55,7 +55,7 @@ endmodule
 // GEN-LABEL: moore.module @gen_top(
 // GEN: %[[B0:.*]] = moore.net wire : <l1>
 // GEN: %[[B1:.*]] = moore.net name "_base" wire : <l1>
-// GEN: moore.instance "c" @gen_child(intfs_0_base: %[[B0]]: !moore.ref<l1>, intfs_1_base: %[[B1]]: !moore.ref<l1>, x: %x: !moore.l2)
+// GEN: moore.instance "c" @gen_child(intfs_0_base: %[[B0]]: !moore.net<l1>, intfs_1_base: %[[B1]]: !moore.net<l1>, x: %x: !moore.l2)
 module gen_top(input logic [1:0] x, output logic [1:0] y);
   gen_bus b[2]();
   gen_child c(b, x, y);

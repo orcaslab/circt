@@ -74,7 +74,7 @@ void debugArg(const std::string &head, mlir::Value op, const Any &value,
   if (auto *val = any_cast<APInt>(&value)) {
     debugArg(head, op, *val, time);
   } else if (auto *val = any_cast<APFloat>(&value)) {
-    debugArg(head, op, val, time);
+    debugArg(head, op, *val, time);
   } else if (auto *val = any_cast<unsigned>(&value)) {
     // Represents an allocated buffer.
     LLVM_DEBUG(dbgs() << "  " << head << ":  " << op << " = Buffer " << *val
@@ -161,7 +161,7 @@ void printAnyValueWithType(llvm::raw_ostream &out, mlir::Type type,
 void scheduleIfNeeded(std::list<mlir::Operation *> &readyList,
                       llvm::DenseMap<mlir::Value, Any> & /*valueMap*/,
                       mlir::Operation *op) {
-  if (std::find(readyList.begin(), readyList.end(), op) == readyList.end()) {
+  if (llvm::find(readyList, op) == readyList.end()) {
     readyList.push_back(op);
   }
 }
