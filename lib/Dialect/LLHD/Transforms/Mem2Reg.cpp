@@ -1331,23 +1331,20 @@ void Promoter::hoistFieldProjections() {
   for (auto &[root, list] : terminals) {
     if (rejectedRoots.contains(root) || !drivenRoots.contains(root))
       continue;
-    // Equal paths are the same field: keep the first projection.
+    // Equal paths are the same field; the first projection of a path is its
+    // canonical one.
     std::map<SmallVector<std::string>, Value> byPath;
-    SmallVector<std::pair<Value, SmallVector<std::string>>> unique;
+    for (auto &[term, path] : list)
+      byPath.insert({path, term});
     SmallVector<std::pair<Value, Value>> duplicates;
-    for (auto &[term, path] : list) {
-      auto [it, inserted] = byPath.insert({path, term});
-      if (inserted)
-        unique.push_back({term, path});
-      else
-        duplicates.push_back({term, it->second});
-    }
-    list = std::move(unique);
     // Terminals that are projections of another terminal (e.g. bit slices of
     // an element that is also driven as a whole) stay in the region as
     // projections of that terminal's slot. The slices may project from a
     // separate projection op of the same field (one `llhd.sig.array_get` per
-    // block): that op then becomes a duplicate of the terminal.
+    // block): that op then becomes a duplicate of the terminal. This is decided
+    // for every terminal, equal paths included: two projections of one field
+    // of such a slot in sibling blocks both stay where they are, as neither
+    // dominates the other and neither is hoisted.
     {
       DenseSet<Value> termValues;
       for (auto &e : list)
@@ -1371,7 +1368,8 @@ void Promoter::hoistFieldProjections() {
         if (!nested) {
           // Find the outermost terminal whose path is a strict prefix.
           for (auto &t : list) {
-            if (!isStrictPrefix(t.second, e.second))
+            if (byPath[t.second] != t.first ||
+                !isStrictPrefix(t.second, e.second))
               continue;
             bool tNested = llvm::any_of(list, [&](auto &u) {
               return isStrictPrefix(u.second, t.second);
@@ -1394,7 +1392,17 @@ void Promoter::hoistFieldProjections() {
         if (!nested)
           outer.push_back(e);
       }
-      list = std::move(outer);
+      // The terminals hoisted: the first of each path. Later ones of the same
+      // path are replaced by it once it is hoisted.
+      std::map<SmallVector<std::string>, Value> hoisted;
+      list.clear();
+      for (auto &[term, path] : outer) {
+        auto [it, inserted] = hoisted.insert({path, term});
+        if (inserted)
+          list.push_back({term, path});
+        else
+          duplicates.push_back({term, it->second});
+      }
     }
     // All paths must be non-empty and pairwise disjoint (no path is a prefix
     // of another one).

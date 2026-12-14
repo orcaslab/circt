@@ -1659,6 +1659,47 @@ hw.module @FieldSlotSlicesOfDuplicateProjection(in %c : i1, in %v : i4, in %w : 
   }
 }
 
+// An element driven as a whole and one of its fields driven in two sibling
+// blocks through two projections of that field (Vortex VX_tex_decode's
+// `slot[i] <= ...; if (a) slot[i].val <= x; else if (b) slot[i].val <= y;`):
+// the element is the field slot, and the two field projections stay
+// projections of it. Neither dominates the other, so neither replaces the
+// other.
+// CHECK-LABEL: @FieldSlotEqualFieldsOfSlotInSiblingBlocks
+hw.module @FieldSlotEqualFieldsOfSlotInSiblingBlocks(in %c : i1, in %v : !hw.struct<a: i2, b: i8>, in %w : i8, in %u : i8) {
+  %true = hw.constant true
+  %init = hw.aggregate_constant [[0 : i2, 0 : i8], [0 : i2, 0 : i8]] : !hw.array<2xstruct<a: i2, b: i8>>
+  // CHECK: %x = llhd.sig
+  // CHECK-NEXT: [[E:%.+]] = llhd.sig.array_get %x[%true]
+  // CHECK-NEXT: llhd.process
+  // CHECK: ^bb2:
+  // CHECK-NEXT: [[W:%.+]] = hw.struct_inject %v["b"], %w
+  // CHECK-NEXT: cf.br ^bb4([[W]] :
+  // CHECK: ^bb3:
+  // CHECK-NEXT: [[U:%.+]] = hw.struct_inject %v["b"], %u
+  // CHECK-NEXT: cf.br ^bb4([[U]] :
+  // CHECK: ^bb4([[V:%.+]]: !hw.struct<a: i2, b: i8>):
+  // CHECK-NEXT: llhd.assign [[E]], [[V]]
+  %x = llhd.sig %init : <!hw.array<2xstruct<a: i2, b: i8>>>
+  llhd.process {
+    cf.br ^bb1
+  ^bb1:
+    %e = llhd.sig.array_get %x[%true] : <!hw.array<2xstruct<a: i2, b: i8>>>
+    llhd.assign %e, %v : !hw.struct<a: i2, b: i8>
+    cf.cond_br %c, ^bb2, ^bb3
+  ^bb2:
+    %b0 = llhd.sig.struct_extract %e["b"] : <!hw.struct<a: i2, b: i8>>
+    llhd.assign %b0, %w : i8
+    cf.br ^bb4
+  ^bb3:
+    %b1 = llhd.sig.struct_extract %e["b"] : <!hw.struct<a: i2, b: i8>>
+    llhd.assign %b1, %u : i8
+    cf.br ^bb4
+  ^bb4:
+    llhd.wait (%c, %v, %w, %u : i1, !hw.struct<a: i2, b: i8>, i8, i8), ^bb1
+  }
+}
+
 // A process that only assigns one bit of an element (Vortex VX_matrix_arbiter's
 // `state[r][c] <= ...`, one `always` block per bit) and reads that bit through a
 // whole-signal probe promotes the bit as its slot: the probe is narrowed to the
