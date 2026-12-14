@@ -7,7 +7,9 @@
 //===----------------------------------------------------------------------===//
 //
 // Interface ports without a modport, and other `inout`-like connections, are
-// imported as `!llhd.ref<T>` module ports. A module that only probes such a
+// imported as `!llhd.ref<T>` module ports, and `inout` net ports as
+// `!llhd.net<T>` ports; a net port is lowered the same way, its assignments
+// becoming assignments of the parent's net at the instance. A module that only probes such a
 // port reads a value and a module that only drives it once produces a value,
 // so the reference can be replaced by an input or output port. A module that
 // drives it once and also probes it (reading back an interface signal it
@@ -51,7 +53,7 @@ struct LowerRefPortsPass
 
 /// How a reference port is used inside its module.
 struct PortUse {
-  SmallVector<ProbeOp> probes;
+  SmallVector<ProbeLikeOp> probes;
   SmallVector<DriveLikeOp> drives;
   /// Drives of constant projections of the port, one drive per projection.
   SmallVector<std::pair<Operation *, DriveLikeOp>> sliceDrives;
@@ -75,19 +77,32 @@ static bool isPlainDrive(DriveLikeOp drive, unsigned operandNumber) {
          (!drive.getTime() || drive.getTime().getDefiningOp<ConstantTimeOp>());
 }
 
-/// The constant index operand of a projection, if it has one.
+/// The type of the value a reference or net port holds.
+static Type getNestedType(Type type) {
+  if (auto netType = dyn_cast<NetType>(type))
+    return netType.getNestedType();
+  return cast<RefType>(type).getNestedType();
+}
+
+/// The constant index operand of a projection, if it has one: the low bit of
+/// a bit slice or the index of an array element, its second operand.
 static Value getProjectionIndex(Operation *op) {
-  if (auto extract = dyn_cast<SigExtractOp>(op))
-    return extract.getLowBit();
-  if (auto get = dyn_cast<SigArrayGetOp>(op))
-    return get.getIndex();
+  if (isa<SigExtractOp, SigArrayGetOp, NetExtractOp, NetArrayGetOp>(op))
+    return op->getOperand(1);
+  return {};
+}
+
+/// The field a struct field projection selects, or null.
+static StringAttr getProjectionField(Operation *op) {
+  if (isa<SigStructExtractOp, NetStructExtractOp>(op))
+    return op->getAttrOfType<StringAttr>("field");
   return {};
 }
 
 /// A projection of the port selecting a constant slice, that is driven exactly
 /// once and used in no other way.
 static DriveLikeOp getSliceDrive(Operation *op) {
-  if (!isa<SigExtractOp, SigArrayGetOp, SigStructExtractOp>(op))
+  if (!getProjectionIndex(op) && !getProjectionField(op))
     return {};
   if (auto index = getProjectionIndex(op))
     if (!index.getDefiningOp<hw::ConstantOp>())
@@ -105,8 +120,8 @@ static DriveLikeOp getSliceDrive(Operation *op) {
 /// Name of the output carrying the value driven into a slice of a port.
 static StringAttr getSliceName(StringAttr port, Operation *op) {
   std::string suffix;
-  if (auto field = dyn_cast<SigStructExtractOp>(op))
-    suffix = field.getField().str();
+  if (auto field = getProjectionField(op))
+    suffix = field.str();
   else if (auto index = getProjectionIndex(op))
     suffix = std::to_string(
         index.getDefiningOp<hw::ConstantOp>().getValue().getZExtValue());
@@ -119,13 +134,12 @@ slicesAreDisjoint(ArrayRef<std::pair<Operation *, DriveLikeOp>> slices) {
   SmallVector<std::pair<uint64_t, uint64_t>> bits; // [low, high)
   llvm::SmallDenseSet<std::pair<StringAttr, int64_t>> elements;
   for (auto [op, drive] : slices) {
-    if (auto extract = dyn_cast<SigExtractOp>(op)) {
-      auto low = extract.getLowBit()
+    if (isa<SigExtractOp, NetExtractOp>(op)) {
+      auto low = getProjectionIndex(op)
                      .getDefiningOp<hw::ConstantOp>()
                      .getValue()
                      .getZExtValue();
-      auto width =
-          hw::getBitWidth(extract.getResult().getType().getNestedType());
+      auto width = hw::getBitWidth(getNestedType(op->getResult(0).getType()));
       for (auto [l, h] : bits)
         if (low < h && l < low + width)
           return false;
@@ -133,8 +147,8 @@ slicesAreDisjoint(ArrayRef<std::pair<Operation *, DriveLikeOp>> slices) {
       continue;
     }
     std::pair<StringAttr, int64_t> key;
-    if (auto field = dyn_cast<SigStructExtractOp>(op))
-      key = {field.getFieldAttr(), -1};
+    if (auto field = getProjectionField(op))
+      key = {field, -1};
     else
       key = {StringAttr{}, (int64_t)getProjectionIndex(op)
                                .getDefiningOp<hw::ConstantOp>()
@@ -150,7 +164,7 @@ static PortUse classify(BlockArgument arg) {
   PortUse use;
   for (auto &operand : arg.getUses()) {
     auto *user = operand.getOwner();
-    if (auto probe = dyn_cast<ProbeOp>(user)) {
+    if (auto probe = dyn_cast<ProbeLikeOp>(user)) {
       use.probes.push_back(probe);
       continue;
     }
@@ -195,7 +209,7 @@ void LowerRefPortsPass::processModule(hw::HWModuleOp module,
   llvm::SmallDenseSet<unsigned> keptInputs;
   for (unsigned i = 0, e = module.getNumInputPorts(); i < e; ++i) {
     auto arg = body->getArgument(i);
-    if (!isa<RefType>(arg.getType()))
+    if (!isa<RefType, NetType>(arg.getType()))
       continue;
     auto use = classify(arg);
     if (use.other)
@@ -255,13 +269,12 @@ void LowerRefPortsPass::processModule(hw::HWModuleOp module,
     drivenInputs.insert(write.input);
   for (auto i : readPorts) {
     auto arg = body->getArgument(i);
-    auto valueType = cast<RefType>(arg.getType()).getNestedType();
+    auto valueType = getNestedType(arg.getType());
     for (auto *user : llvm::make_early_inc_range(arg.getUsers())) {
-      auto probe = dyn_cast<ProbeOp>(user);
-      if (!probe)
+      if (!isa<ProbeLikeOp>(user))
         continue; // the drive of a read-write port, lowered below
-      probe.replaceAllUsesWith(arg);
-      probe.erase();
+      user->getResult(0).replaceAllUsesWith(arg);
+      user->erase();
     }
     arg.setType(valueType);
     auto &port = ports[type.getPortIdForInputId(i)];
@@ -332,9 +345,14 @@ void LowerRefPortsPass::processModule(hw::HWModuleOp module,
     auto inst = use->getInstance<hw::InstanceOp>();
     OpBuilder builder(inst);
     auto targets = instanceTargets.lookup(inst);
-    for (auto i : readPorts)
-      inst.setOperand(
-          i, ProbeOp::create(builder, inst.getLoc(), inst.getOperand(i)));
+    for (auto i : readPorts) {
+      Value port = inst.getOperand(i);
+      inst.setOperand(i, isa<NetType>(port.getType())
+                             ? Value(ProbeNetOp::create(builder, inst.getLoc(),
+                                                        port))
+                             : Value(ProbeOp::create(builder, inst.getLoc(),
+                                                     port)));
+    }
     if (writes.empty())
       continue;
     SmallVector<Value> operands;
@@ -351,6 +369,12 @@ void LowerRefPortsPass::processModule(hw::HWModuleOp module,
       inst.getResult(r).replaceAllUsesWith(newInst.getResult(r));
     builder.setInsertionPointAfter(newInst);
     for (unsigned k = 0; k < writes.size(); ++k) {
+      // A net is assigned without delay, as it was in the module.
+      if (isa<NetType>(targets[k].getType())) {
+        AssignNetOp::create(builder, inst.getLoc(), targets[k],
+                            newInst.getResult(oldResults + k), Value());
+        continue;
+      }
       if (!writeDelays[k]) {
         AssignOp::create(builder, inst.getLoc(), targets[k],
                          newInst.getResult(oldResults + k), Value());

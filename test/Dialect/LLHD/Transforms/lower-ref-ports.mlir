@@ -173,3 +173,42 @@ hw.module @UseInterleavedPortAttrs(in %v : i8, out o : i8) {
   %o = hw.instance "m" @InterleavedPortAttrs(r: %a: !llhd.ref<i8>, x: %v: i8) -> (o: i8)
   hw.output %o : i8
 }
+
+// An `inout` net port is lowered the same way: one only probed becomes an
+// input, read from the parent's net; one assigned in slices becomes an output
+// per slice, assigned to the parent's net at the instance.
+
+// CHECK-LABEL: hw.module private @NetLeaf
+// CHECK-SAME: in %bus : i8
+// CHECK-SAME: out w_0 : i4
+// CHECK-SAME: out w_4 : i4
+// CHECK-NOT: llhd.
+// CHECK: hw.output %bus,
+hw.module private @NetLeaf(in %bus : !llhd.net<i8>, in %w : !llhd.net<i8>, out o : i8) {
+  %c0_i3 = hw.constant 0 : i3
+  %c4_i3 = hw.constant 4 : i3
+  %0 = llhd.prb_net %bus : i8
+  %1 = comb.extract %0 from 0 : (i8) -> i4
+  %2 = comb.extract %0 from 4 : (i8) -> i4
+  %w0 = llhd.net.extract %w from %c0_i3 : <i8> -> <i4>
+  %w4 = llhd.net.extract %w from %c4_i3 : <i8> -> <i4>
+  llhd.assign_net %w0, %2 : i4
+  llhd.assign_net %w4, %1 : i4
+  hw.output %0 : i8
+}
+
+// CHECK-LABEL: hw.module @NetTop
+// CHECK: [[W0:%.+]] = llhd.net.extract %w from
+// CHECK: [[W4:%.+]] = llhd.net.extract %w from
+// CHECK: [[P:%.+]] = llhd.prb_net %bus
+// CHECK: %leaf.o, %leaf.w_0, %leaf.w_4 = hw.instance "leaf" @NetLeaf(bus: [[P]]: i8) -> (o: i8, w_0: i4, w_4: i4)
+// CHECK-NEXT: llhd.assign_net [[W0]], %leaf.w_0 : i4
+// CHECK-NEXT: llhd.assign_net [[W4]], %leaf.w_4 : i4
+hw.module @NetTop(in %v : i8, out o : i8, out r : i8) {
+  %bus = llhd.net wire : <i8>
+  %w = llhd.net wire : <i8>
+  llhd.assign_net %bus, %v : i8
+  %leaf.o = hw.instance "leaf" @NetLeaf(bus: %bus: !llhd.net<i8>, w: %w: !llhd.net<i8>) -> (o: i8)
+  %r = llhd.prb_net %w : i8
+  hw.output %leaf.o, %r : i8, i8
+}
