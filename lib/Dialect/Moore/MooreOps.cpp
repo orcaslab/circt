@@ -831,9 +831,13 @@ LogicalResult ConcatRefOp::inferReturnTypes(
     return emitOptionalError(loc, "requires at least one operand");
   Domain domain = Domain::TwoValued;
   unsigned width = 0;
+  // An assignment may target variables and nets together, as in
+  // `assign {intf.field, wire_bits} = x;`: the concatenation of a ref and a
+  // net is a ref, which SimplifyRefs splits back into one assignment of each
+  // operand.
+  bool allNets = true;
   for (Value operand : operands) {
-    if (operand.getType().getTypeID() != operands[0].getType().getTypeID())
-      return emitOptionalError(loc, "operands must all be refs or all be nets");
+    allNets &= isa<NetType>(operand.getType());
     UnpackedType nestedType =
         cast<WrapperType>(operand.getType()).getNestedType();
     PackedType packedType = dyn_cast<PackedType>(nestedType);
@@ -852,8 +856,13 @@ LogicalResult ConcatRefOp::inferReturnTypes(
     }
     width += *bitSize;
   }
-  results.push_back(cast<WrapperType>(operands[0].getType())
-                        .withNestedType(IntType::get(context, width, domain)));
+  // The wrapper of the first operand of the result's kind.
+  auto kindOperand = *llvm::find_if(operands, [&](Value operand) {
+    return allNets || !isa<NetType>(operand.getType());
+  });
+  auto wrapper = cast<WrapperType>(kindOperand.getType());
+  results.push_back(
+      wrapper.withNestedType(IntType::get(context, width, domain)));
   return success();
 }
 

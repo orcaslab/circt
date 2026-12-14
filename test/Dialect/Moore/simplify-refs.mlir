@@ -244,3 +244,19 @@ moore.module @NetStructExtractAcrossFields(in %a: !moore.net<struct<{x: i8, y: i
   %0 = moore.extract_ref %a from 6 : net<struct<{x: i8, y: i8}>> -> net<i4>
   moore.assign %0, %v : net<i4>
 }
+
+// An assignment to variables and nets together, `assign {v, w} = x;`: the
+// concatenation of a ref and a net is a ref, split into one assignment of
+// each.
+// CHECK-LABEL: moore.module @MixedRefNetConcat
+moore.module @MixedRefNetConcat(in %x: !moore.i12) {
+  %v = moore.variable : <i8>
+  %w = moore.net wire : <i4>
+  // CHECK-NOT: moore.concat_ref
+  // CHECK: [[HI:%.+]] = moore.extract %x from 4 : i12 -> i8
+  // CHECK: moore.assign %v, [[HI]] : ref<i8>
+  // CHECK: [[LO:%.+]] = moore.extract %x from 0 : i12 -> i4
+  // CHECK: moore.assign %w, [[LO]] : net<i4>
+  %0 = moore.concat_ref %v, %w : (!moore.ref<i8>, !moore.net<i4>) -> ref<i12>
+  moore.assign %0, %x : ref<i12>
+}

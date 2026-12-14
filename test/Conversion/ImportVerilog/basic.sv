@@ -5544,3 +5544,15 @@ module ModuleWithAttrs();
   (* keep_hierarchy *)
   Dummy arr [1:0] ();
 endmodule
+
+// An assignment to a variable and a net together: their concatenation is a ref.
+// CHECK-LABEL: moore.module @MixedConcatAssign
+module MixedConcatAssign(input logic [11:0] x);
+  // CHECK: %v = moore.variable : <l8>
+  // CHECK: %w = moore.net wire : <l4>
+  // CHECK: [[CAT:%.+]] = moore.concat_ref %v, %w : (!moore.ref<l8>, !moore.net<l4>) -> ref<l12>
+  // CHECK: moore.assign [[CAT]], {{%.+}} : ref<l12>
+  logic [7:0] v;
+  wire [3:0] w;
+  assign {v, w} = x;
+endmodule
