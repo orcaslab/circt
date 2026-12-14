@@ -2485,6 +2485,42 @@ hw.module @MuxOfSameIndexInjects(in %c : i1, in %x : !hw.array<4xi8>, in %i : i2
   hw.output %2 : !hw.array<4xi8>
 }
 
+// A mux between an array and the array created from its elements but one
+// sinks into that element: the last of the per-element conditional writes
+// `if (en[i]) a[i] <= v[i]`, whose inject completed a chain at every index and
+// became an `hw.array_create`, folds like the others.
+// CHECK-LABEL: hw.module @MuxOfCreateAndArray
+hw.module @MuxOfCreateAndArray(in %c : i1, in %x : !hw.array<4xi8>, in %a : i8, in %b : i8, in %d : i8, in %e : i8, out out : !hw.array<4xi8>, out out2 : !hw.array<4xi8>, out out3 : !hw.array<4xi8>, out out4 : !hw.array<4xi8>) {
+  %c0_i2 = hw.constant 0 : i2
+  %c1_i2 = hw.constant 1 : i2
+  %c2_i2 = hw.constant 2 : i2
+  %c-1_i2 = hw.constant -1 : i2
+  // CHECK: [[X0:%.+]] = hw.array_get %x[%c0_i2]
+  // CHECK-NEXT: [[MUX:%.+]] = comb.mux %c, %e, [[X0]] : i8
+  // CHECK-NEXT: [[ALL:%.+]] = hw.array_create %a, %b, %d, [[MUX]] : i8
+  %0 = hw.array_inject %x[%c-1_i2], %a : !hw.array<4xi8>, i2
+  %1 = hw.array_inject %0[%c2_i2], %b : !hw.array<4xi8>, i2
+  %2 = hw.array_inject %1[%c1_i2], %d : !hw.array<4xi8>, i2
+  %3 = hw.array_create %a, %b, %d, %e : i8
+  %4 = comb.mux %c, %3, %2 : !hw.array<4xi8>
+  // The created array as the false value.
+  // CHECK-NEXT: [[X02:%.+]] = hw.array_get %x[%c0_i2]
+  // CHECK-NEXT: [[MUX2:%.+]] = comb.mux %c, [[X02]], %e : i8
+  // CHECK-NEXT: [[ALL2:%.+]] = hw.array_create %a, %b, %d, [[MUX2]] : i8
+  %5 = comb.mux %c, %2, %3 : !hw.array<4xi8>
+  // Two elements differ: no fold.
+  // CHECK-NEXT: [[TWO:%.+]] = hw.array_create %a, %b, %e, %e : i8
+  // CHECK-NEXT: [[MUX3:%.+]] = comb.mux %c, [[TWO]], {{%.+}} : !hw.array<4xi8>
+  %6 = hw.array_create %a, %b, %e, %e : i8
+  %7 = comb.mux %c, %6, %2 : !hw.array<4xi8>
+  // Equal at every index: the mux is the array.
+  %8 = hw.array_get %x[%c0_i2] : !hw.array<4xi8>, i2
+  %9 = hw.array_create %a, %b, %d, %8 : i8
+  %10 = comb.mux %c, %9, %2 : !hw.array<4xi8>
+  // CHECK-NEXT: hw.output [[ALL]], [[ALL2]], [[MUX3]], [[X:%.+]] :
+  hw.output %4, %5, %7, %10 : !hw.array<4xi8>, !hw.array<4xi8>, !hw.array<4xi8>, !hw.array<4xi8>
+}
+
 // Zero-width integers have a single value: any two compare equal.
 // CHECK-LABEL: hw.module @ICmpZeroWidth
 hw.module @ICmpZeroWidth(in %a : i1, in %b : i1, out eq : i1, out ne : i1, out ult : i1) {

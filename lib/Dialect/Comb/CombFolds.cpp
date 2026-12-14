@@ -2621,6 +2621,86 @@ static bool foldMuxOfUniformArrays(MuxOp op, PatternRewriter &rewriter) {
   return true;
 }
 
+/// The elements of an array known at each index, null where unknown: those of
+/// an `hw.array_create`, or those a chain of injects at constant indices
+/// writes, the latest write of an index first. An inject at a dynamic index
+/// ends the chain: it may write any element not yet known. Returns the array
+/// the chain starts from, whose elements stay unknown otherwise; null if a
+/// dynamic index ended it.
+static Value getKnownArrayElements(Value array, SmallVectorImpl<Value> &known) {
+  auto base = array;
+  while (auto inject = base.getDefiningOp<hw::ArrayInjectOp>()) {
+    APInt index;
+    if (!matchPattern(inject.getIndex(), m_ConstantInt(&index)))
+      return {};
+    if (index.ult(known.size()) && !known[index.getZExtValue()])
+      known[index.getZExtValue()] = inject.getElement();
+    base = inject.getInput();
+  }
+  if (auto create = base.getDefiningOp<hw::ArrayCreateOp>()) {
+    auto inputs = create.getInputs();
+    for (unsigned i = 0, e = known.size(); i < e; ++i)
+      if (!known[i])
+        known[i] = inputs[e - 1 - i];
+  }
+  return base;
+}
+
+/// Whether `value` reads `array` at the constant index `index`.
+static bool isArrayGetAt(Value value, Value array, unsigned index) {
+  auto get = value.getDefiningOp<hw::ArrayGetOp>();
+  APInt getIndex;
+  return get && get.getInput() == array &&
+         matchPattern(get.getIndex(), m_ConstantInt(&getIndex)) &&
+         getIndex == index;
+}
+
+/// Fold `mux(cond, array_create(..., v, ...), arr)`, where the created array
+/// holds the elements of `arr` but `v` at one constant index `k`, into
+/// `array_inject(arr, k, mux(cond, v, array_get(arr, k)))`; with `createIsTrue`
+/// false, the array created is the false value instead. A created array equal
+/// to `arr` at every index makes the mux `arr`.
+static bool foldMuxOfCreateAndArray(MuxOp op, bool createIsTrue,
+                                    PatternRewriter &rewriter) {
+  auto create = (createIsTrue ? op.getTrueValue() : op.getFalseValue())
+                    .getDefiningOp<hw::ArrayCreateOp>();
+  Value array = createIsTrue ? op.getFalseValue() : op.getTrueValue();
+  if (!create)
+    return false;
+  auto inputs = create.getInputs();
+  unsigned numElements = inputs.size();
+  if (numElements < 2)
+    return false;
+  SmallVector<Value> known(numElements);
+  Value base = getKnownArrayElements(array, known);
+  std::optional<unsigned> differing;
+  for (unsigned i = 0; i < numElements; ++i) {
+    Value input = inputs[numElements - 1 - i];
+    if (known[i] ? known[i] == input
+                 : base && isArrayGetAt(input, base, i))
+      continue;
+    if (differing)
+      return false;
+    differing = i;
+  }
+  if (!differing) {
+    replaceOpAndCopyNamehint(rewriter, op, array);
+    return true;
+  }
+  Value index = hw::ConstantOp::create(
+      rewriter, op.getLoc(),
+      APInt(llvm::Log2_64_Ceil(numElements), *differing));
+  Value newElem = inputs[numElements - 1 - *differing];
+  Value oldElem =
+      rewriter.createOrFold<hw::ArrayGetOp>(op.getLoc(), array, index);
+  Value elemMux = rewriter.createOrFold<MuxOp>(
+      op.getLoc(), op.getCond(), createIsTrue ? newElem : oldElem,
+      createIsTrue ? oldElem : newElem, op.getTwoState());
+  replaceOpWithNewOpAndCopyNamehint<hw::ArrayInjectOp>(rewriter, op, array,
+                                                       index, elemMux);
+  return true;
+}
+
 /// If the mux condition is an operand to the op defining its true or false
 /// value, replace the condition with 1 or 0.
 static bool assumeMuxCondInOperand(Value muxCond, Value muxValue,
@@ -2968,6 +3048,16 @@ LogicalResult MuxRewriter::matchAndRewrite(MuxOp op,
         rewriter, op, op.getTrueValue(), falseInject.getIndex(), elemMux);
     return success();
   }
+
+  // Fold `mux(cond, array_create(...), arr)` where the created array equals
+  // `arr` but at one constant index, and the symmetric form, into a
+  // constant-index inject of the element mux, as for the injects above. The
+  // inject of the true value may already have become an `hw.array_create`:
+  // when it completes a chain of injects at every index, as the last of the
+  // per-element conditional writes `if (en[i]) a[i] <= v[i]` does.
+  if (foldMuxOfCreateAndArray(op, /*createIsTrue=*/true, rewriter) ||
+      foldMuxOfCreateAndArray(op, /*createIsTrue=*/false, rewriter))
+    return success();
 
   // Fold `mux(cond, struct_inject(s, field, v1), struct_inject(s, field, v2))`
   // into `struct_inject(s, field, mux(cond, v1, v2))`.
