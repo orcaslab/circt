@@ -1629,9 +1629,16 @@ std::optional<MatchedPattern> CutRewriter::patternMatchCut(const Cut &cut) {
     return {};
 
   // Compute the area-flow contribution from the cut inputs so that cuts
-  // covering internal logic nodes account for the area of their inputs.
+  // covering internal logic nodes account for the area of their inputs. Only
+  // the area strategy counts it: for timing, a cut's area breaks ties between
+  // cuts of equal delay, here and in the priority cuts kept per node, and area
+  // flow would favor cuts over shared nodes there, evicting the cuts the
+  // node's fanouts need to reach their least delay. Area recovery under the
+  // required times is a separate step from delay-oriented mapping.
   double inputAreaFlow = 0.0;
   for (uint32_t inputIndex : cut.inputs) {
+    if (options.strategy != OptimizationStrategyArea)
+      break;
     if (isAlwaysCutInput(network, inputIndex))
       continue;
     const CutSet *cutSet = cutEnumerator.getCutSet(inputIndex);
