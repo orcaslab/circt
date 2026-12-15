@@ -1,4 +1,5 @@
 // RUN: circt-opt %s --arc-activity="region-size=2" | FileCheck %s
+// RUN: circt-opt %s --arc-activity="region-size=2 stats=true" | FileCheck %s --check-prefix=STATS
 
 // The regions of a model, each under a flag (`act$<n>`, set while clean),
 // executed only once a value they read changed: an input (compared with its
@@ -9,6 +10,16 @@ func.func private @effect(%arg0: i8)
 func.func private @memoized(%arg0: i8) -> i8
 
 // CHECK-LABEL: arc.model @Basic
+// With stats: a counter per region (its executions, named with its weight),
+// one of the evaluations, and one per change that clears flags.
+// STATS-LABEL: arc.model @Basic
+// STATS-DAG: [[N0:%.+]] = arc.alloc_state %arg0 {name = "act$n0$w{{[0-9]+}}"} : (!arc.storage) -> !arc.state<i64>
+// STATS-DAG: [[E:%.+]] = arc.alloc_state %arg0 {name = "act$e"} : (!arc.storage) -> !arc.state<i64>
+// STATS-DAG: arc.alloc_state %arg0 {name = "act$c{{[0-9]+}}$w:r$t{{[0-9]+}}"}
+// STATS-DAG: arc.alloc_state %arg0 {name = "act$c{{[0-9]+}}$in:a$t{{[0-9]+}}"}
+// STATS-DAG: [[EV:%.+]] = arc.state_read [[E]] : <i64>
+// STATS-DAG: [[EA:%.+]] = comb.add [[EV]], %{{.+}} : i64
+// STATS-DAG: arc.state_write [[E]] = [[EA]] : <i64>
 arc.model @Basic io !hw.modty<input clk : i1, input a : i8, input b : i8, output x : i8, output y : i8> {
 ^bb0(%arg0: !arc.storage):
   %in_clk = arc.root_input "clk", %arg0 : (!arc.storage) -> !arc.state<i1>

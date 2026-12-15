@@ -839,6 +839,24 @@ LogicalResult ModelActivity::run() {
     trueVal = hw::ConstantOp::create(b, model.getLoc(), b.getI1Type(), 1);
     falseVal = hw::ConstantOp::create(b, model.getLoc(), b.getI1Type(), 0);
   }
+  // With stats, the model's evaluations too (act$e), the denominator of the
+  // regions' counts.
+  if (pass.stats) {
+    Value evals = newState(OpBuilder(model).getI64Type(), "act$e");
+    OpBuilder b(model.getContext());
+    if (!body->empty() && body->back().hasTrait<OpTrait::IsTerminator>())
+      b.setInsertionPoint(&body->back());
+    else
+      b.setInsertionPointToEnd(body);
+    auto loc = model.getLoc();
+    auto n = StateReadOp::create(b, loc, evals);
+    auto one = hw::ConstantOp::create(b, loc, b.getI64Type(), 1);
+    auto add = comb::AddOp::create(b, loc, n, one);
+    created.insert(n);
+    created.insert(one);
+    created.insert(add);
+    created.insert(StateWriteOp::create(b, loc, evals, add));
+  }
 
   // Readers and writers per state (a copied read makes its reader a reader).
   DenseMap<Value, SetVector<ActRegion *>> readers, writers;
