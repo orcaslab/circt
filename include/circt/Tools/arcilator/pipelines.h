@@ -91,6 +91,18 @@ struct ArcStateLoweringOptions
     : mlir::PassPipelineOptions<ArcStateLoweringOptions> {
   Option<bool> shouldInline{*this, "inline", llvm::cl::desc("Inline arcs"),
                             llvm::cl::init(true)};
+  Option<bool> activity{
+      *this, "activity",
+      llvm::cl::desc("Evaluate only the regions whose inputs changed"),
+      llvm::cl::init(false)};
+  Option<unsigned> activityRegionSize{
+      *this, "activity-region-size",
+      llvm::cl::desc("The size (ops) an activity region aims at"),
+      llvm::cl::init(48)};
+  Option<bool> activityStats{
+      *this, "activity-stats",
+      llvm::cl::desc("Count each activity region's executions in the state"),
+      llvm::cl::init(false)};
 };
 void populateArcStateLoweringPipeline(
     mlir::OpPassManager &pm, const ArcStateLoweringOptions &options = {});

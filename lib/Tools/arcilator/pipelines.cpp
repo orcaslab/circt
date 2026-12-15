@@ -126,6 +126,13 @@ void circt::populateArcStateLoweringPipeline(
   pm.addPass(createCSEPass());
   pm.addPass(arc::createArcCanonicalizer());
   pm.addPass(arc::createLowerCoroutinesPass());
+  if (options.activity) {
+    arc::ActivityPassOptions opts;
+    opts.regionSize = options.activityRegionSize;
+    opts.stats = options.activityStats;
+    pm.addPass(arc::createActivityPass(opts));
+    pm.addPass(createCSEPass());
+  }
 }
 
 void circt::populateArcStateAllocationPipeline(

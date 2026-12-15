@@ -381,6 +381,69 @@ def MakeTables : Pass<"arc-make-tables", "mlir::ModuleOp"> {
   let dependentDialects = ["arc::ArcDialect"];
 }
 
+def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
+  let summary = "Evaluate only the regions of a model whose inputs changed";
+  let description = [{
+    Partitions the logic of every `arc.model` into regions and gives each
+    region a flag in the model's state: a region executes only when a value it
+    reads changed since its last execution, which makes an evaluation's cost
+    follow the design's activity rather than its size (essential-signal
+    simulation).
+
+    The pass runs after state lowering (`arc-lower-state`, `arc-merge-ifs`),
+    on the model's body block and, recursively, on the bodies of its top-level
+    `scf.if` ops without results (the clock edges), whose conditions are
+    computed on every evaluation. In each block:
+
+    - The ops are grouped into atoms (an op joins the atom of its users when
+      all of them are in one atom and moving it there crosses no access to a
+      state it reads or writes) and the atoms, in the order of their last op,
+      into regions of about `region-size` ops (a cut chosen to minimize the
+      values crossing it).
+    - A region executes if its flag is clear, and sets it first. A value one
+      region computes and another reads is kept in a state of its own (a
+      constant, a state read that no write separates from its reader is copied
+      into the reader instead).
+    - A write to a state, a memory, or such a value compares the new value with
+      the old one and, if it differs, clears the flags of the regions that
+      read it (and of its other writers).
+    - Each input that a region reads is compared with its value at the
+      previous comparison, kept in a state, and clears the flags of its readers
+      if it changed: on every evaluation, or, if only the regions of one clock
+      edge read it, on that edge only (between edges they do not execute).
+    - A region left with nothing to execute (every value it computed copied
+      into its readers) is removed with its flag.
+    - An op with a side effect (a non-pure DPI call, say) is never skipped: its
+      region executes on every evaluation. A side effect under an `scf.if`
+      marked `arc.on_change` (a combinational process's body, which executes
+      only when one of its operands changed) does not prevent skipping.
+
+    The flags start clear (a zeroed state), so the first evaluation executes
+    every region. A driver that writes a model's state other than its inputs
+    (a memory, say) after its first evaluation must clear the flags (the
+    states named `act$<n>`) to have that write seen.
+  }];
+  let dependentDialects = ["arc::ArcDialect", "comb::CombDialect",
+                           "hw::HWDialect", "mlir::scf::SCFDialect"];
+  let options = [
+    Option<"regionSize", "region-size", "unsigned", "48",
+           "The size (ops) a region aims at">,
+    Option<"stats", "stats", "bool", "false",
+           "Count each region's executions in a state named act$n<n>$w<ops>, "
+           "and each change that clears flags in one named act$c<n>$<what>">,
+  ];
+  let statistics = [
+    Statistic<"numRegions", "regions", "Regions with a flag">,
+    Statistic<"numAlways", "always", "Ops executed on every evaluation">,
+    Statistic<"numSlots", "slots", "Values kept in a state between regions">,
+    Statistic<"numClones", "clones", "Values copied into the region reading them">,
+    Statistic<"numInputs", "inputs", "Inputs compared with their last value">,
+    Statistic<"numInputsInEdge", "inputs-in-edge", "Inputs compared in a clock edge only">,
+    Statistic<"numSunk", "sunk", "Ops moved into the clock edge that reads them">,
+    Statistic<"numIdle", "idle", "Regions removed with nothing left to execute">,
+  ];
+}
+
 def MergeIfsPass : Pass<"arc-merge-ifs"> {
   let summary = "Merge control flow structures";
   let description = [{

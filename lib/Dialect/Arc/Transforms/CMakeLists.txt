@@ -1,4 +1,5 @@
 add_circt_dialect_library(CIRCTArcTransforms
+  Activity.cpp
   AddTaps.cpp
   AllocateState.cpp
   ArcCanonicalizer.cpp

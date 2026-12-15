@@ -141,6 +141,22 @@ static llvm::cl::opt<std::string> stateFile("state-file",
                                             llvm::cl::init(""),
                                             llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<bool>
+    activity("activity",
+             llvm::cl::desc("Evaluate only the regions of a model whose "
+                            "inputs changed (arc-activity)"),
+             llvm::cl::init(false), llvm::cl::cat(mainCategory));
+
+static llvm::cl::opt<unsigned> activityRegionSize(
+    "activity-region-size",
+    llvm::cl::desc("The size (ops) an activity region aims at"),
+    llvm::cl::init(48), llvm::cl::cat(mainCategory));
+
+static llvm::cl::opt<bool> activityStats(
+    "activity-stats",
+    llvm::cl::desc("Count each activity region's executions in the state"),
+    llvm::cl::init(false), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> shouldInline("inline", llvm::cl::desc("Inline arcs"),
                                         llvm::cl::init(true),
                                         llvm::cl::cat(mainCategory));
@@ -421,6 +437,9 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
 
   ArcStateLoweringOptions loweringOpt;
   loweringOpt.shouldInline = shouldInline;
+  loweringOpt.activity = activity;
+  loweringOpt.activityRegionSize = activityRegionSize;
+  loweringOpt.activityStats = activityStats;
   populateArcStateLoweringPipeline(pm, loweringOpt);
 
   // Allocate states.

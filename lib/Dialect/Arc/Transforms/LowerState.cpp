@@ -595,6 +595,10 @@ LogicalResult OpLowering::lower(ExecuteOp op) {
     intTypes.push_back(builder.getIntegerType(getMemoBitWidth(type)));
   auto ifOp = scf::IfOp::create(builder, loc, intTypes, changed,
                                 /*withElseRegion=*/true);
+  // The side effects in its body happen only when an operand changed (or on
+  // the first evaluation): arc-activity may skip the region it is in when
+  // none of that region's inputs changed.
+  ifOp->setAttr("arc.on_change", builder.getUnitAttr());
   auto yieldAsIntegers = [&](ValueRange values) {
     SmallVector<Value> ints;
     for (auto value : values)
