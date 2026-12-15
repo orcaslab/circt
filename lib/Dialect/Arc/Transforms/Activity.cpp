@@ -141,6 +141,11 @@ struct ModelActivity {
   // Rewriting.
   Value newState(Type type, StringRef name);
   Value changed(OpBuilder &builder, Location loc, Value a, Value b);
+  void invalidateIf(OpBuilder &builder, Location loc,
+                    ArrayRef<ActRegion *> targets, Value ne, const Twine &what);
+  bool branchless(ArrayRef<ActRegion *> targets) const {
+    return pass.branchless && targets.size() <= pass.branchless;
+  }
   void invalidate(OpBuilder &builder, Location loc, ArrayRef<ActRegion *> targets,
                   const Twine &what);
   std::string describe(Value state);
@@ -690,6 +695,36 @@ void ModelActivity::invalidate(OpBuilder &builder, Location loc,
   created.insert(StateWriteOp::create(builder, loc, counter, add));
 }
 
+/// Clears the flags of `targets` if `ne` holds, without a branch: each flag
+/// and-ed with !ne (a set flag means clean). With stats, counts the change.
+void ModelActivity::invalidateIf(OpBuilder &builder, Location loc,
+                                 ArrayRef<ActRegion *> targets, Value ne,
+                                 const Twine &what) {
+  auto eq = comb::XorOp::create(builder, loc, ne, trueVal);
+  created.insert(eq);
+  for (auto *t : targets) {
+    auto f = StateReadOp::create(builder, loc, t->flag);
+    auto nf = comb::AndOp::create(builder, loc, f, eq);
+    created.insert(f);
+    created.insert(nf);
+    created.insert(StateWriteOp::create(builder, loc, t->flag, nf));
+  }
+  if (!pass.stats)
+    return;
+  Value counter = newState(builder.getI64Type(),
+                           ("act$c" + Twine(numChangeCounters++) + "$" + what +
+                            "$t" + Twine(targets.size()))
+                               .str());
+  auto n = StateReadOp::create(builder, loc, counter);
+  auto zero = hw::ConstantOp::create(builder, loc, builder.getIntegerType(63), 0);
+  auto inc = comb::ConcatOp::create(builder, loc, zero, ne);
+  auto add = comb::AddOp::create(builder, loc, n, inc);
+  for (Operation *x : {n.getOperation(), zero.getOperation(), inc.getOperation(),
+                       add.getOperation()})
+    created.insert(x);
+  created.insert(StateWriteOp::create(builder, loc, counter, add));
+}
+
 /// A state or memory for a stats counter's name: its name, else its kind
 /// and its position among the model's allocations.
 std::string ModelActivity::describe(Value state) {
@@ -964,6 +999,11 @@ LogicalResult ModelActivity::run() {
           targets.push_back(r);
       if (targets.empty()) {
         created.insert(StateWriteOp::create(b, loc, c.slot, v));
+      } else if (branchless(targets)) {
+        auto ne = changed(b, loc, v, old);
+        created.insert(StateWriteOp::create(b, loc, c.slot, v));
+        invalidateIf(b, loc, targets, ne,
+                     "slot:r" + Twine(c.from->gated ? (int)c.from->id : -1));
       } else {
         auto ne = changed(b, loc, v, old);
         auto ifOp = scf::IfOp::create(b, loc, TypeRange{}, ne, false);
@@ -1047,6 +1087,12 @@ LogicalResult ModelActivity::run() {
           invalidate(b, loc, targets, "w:" + (pass.stats ? describe(s) : ""));
           continue;
         }
+        if (branchless(targets)) {
+          b.setInsertionPointAfter(x);
+          invalidateIf(b, loc, targets, ne,
+                       "w:" + (pass.stats ? describe(s) : ""));
+          continue;
+        }
         auto ifOp = scf::IfOp::create(b, loc, TypeRange{}, ne, false);
         created.insert(ifOp);
         x->moveBefore(ifOp.thenBlock()->getTerminator());
@@ -1111,6 +1157,11 @@ LogicalResult ModelActivity::run() {
       created.insert(now);
       created.insert(prev);
       auto ne = changed(b, loc, now, prev);
+      if (branchless(targets)) {
+        created.insert(StateWriteOp::create(b, loc, last, now));
+        invalidateIf(b, loc, targets, ne, "in:" + in.getName());
+        continue;
+      }
       auto ifOp = scf::IfOp::create(b, loc, TypeRange{}, ne, false);
       created.insert(ifOp);
       b.setInsertionPoint(ifOp.thenBlock()->getTerminator());
@@ -1155,6 +1206,28 @@ LogicalResult ModelActivity::run() {
         x->erase();
         if (auto *y = f.getDefiningOp(); y && y->use_empty())
           y->erase();
+      }
+      // (its writes first, with what only they used: a branchless change's
+      // and of the flag's read; then its reads)
+      for (auto *user : llvm::make_early_inc_range(r->flag.getUsers())) {
+        auto w = dyn_cast<StateWriteOp>(user);
+        if (!w)
+          continue;
+        Value v = w.getValue();
+        w.erase();
+        SmallVector<Operation *> dead;
+        if (auto *d = v.getDefiningOp())
+          dead.push_back(d);
+        while (!dead.empty()) {
+          Operation *d = dead.pop_back_val();
+          if (!d->use_empty() || d->getNumRegions() ||
+              !(isa<StateReadOp>(d) || isMemoryEffectFree(d)))
+            continue;
+          for (auto operand : d->getOperands())
+            if (auto *o = operand.getDefiningOp())
+              dead.push_back(o);
+          d->erase();
+        }
       }
       for (auto *user : llvm::make_early_inc_range(r->flag.getUsers()))
         user->erase();

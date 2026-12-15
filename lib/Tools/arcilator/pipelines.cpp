@@ -130,6 +130,7 @@ void circt::populateArcStateLoweringPipeline(
     arc::ActivityPassOptions opts;
     opts.regionSize = options.activityRegionSize;
     opts.stats = options.activityStats;
+    opts.branchless = options.activityBranchless;
     pm.addPass(arc::createActivityPass(opts));
     pm.addPass(createCSEPass());
   }

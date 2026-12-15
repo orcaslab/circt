@@ -1,5 +1,6 @@
 // RUN: circt-opt %s --arc-activity="region-size=2" | FileCheck %s
 // RUN: circt-opt %s --arc-activity="region-size=2 stats=true" | FileCheck %s --check-prefix=STATS
+// RUN: circt-opt %s --arc-activity="region-size=2 branchless=8" | FileCheck %s --check-prefix=BL
 
 // The regions of a model, each under a flag (`act$<n>`, set while clean),
 // executed only once a value they read changed: an input (compared with its
@@ -12,6 +13,18 @@ func.func private @memoized(%arg0: i8) -> i8
 // CHECK-LABEL: arc.model @Basic
 // With stats: a counter per region (its executions, named with its weight),
 // one of the evaluations, and one per change that clears flags.
+// With branchless=8, a change is applied without a branch: the value stored
+// unconditionally, each flag it clears and-ed with the equality.
+// BL-LABEL: arc.model @Basic
+// BL: [[NOW:%.+]] = arc.state_read %in_b : <i8>
+// BL: [[PREV:%.+]] = arc.state_read [[LAST:%.+]] : <i8>
+// BL: [[NE:%.+]] = comb.icmp ne [[NOW]], [[PREV]] : i8
+// BL: arc.state_write [[LAST]] = [[NOW]] : <i8>
+// BL: [[EQ:%.+]] = comb.xor [[NE]], %true : i1
+// BL: [[F:%.+]] = arc.state_read [[FLAG:%.+]] : <i1>
+// BL: [[NF:%.+]] = comb.and [[F]], [[EQ]] : i1
+// BL: arc.state_write [[FLAG]] = [[NF]] : <i1>
+// BL-NOT: scf.if [[NE]]
 // STATS-LABEL: arc.model @Basic
 // STATS-DAG: [[N0:%.+]] = arc.alloc_state %arg0 {name = "act$n0$w{{[0-9]+}}"} : (!arc.storage) -> !arc.state<i64>
 // STATS-DAG: [[E:%.+]] = arc.alloc_state %arg0 {name = "act$e"} : (!arc.storage) -> !arc.state<i64>

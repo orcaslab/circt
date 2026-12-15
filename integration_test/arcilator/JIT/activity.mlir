@@ -4,6 +4,8 @@
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=2 | FileCheck --match-full-lines %t/act.mlir
+// RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=2 --activity-branchless=8 | FileCheck --match-full-lines %t/act.mlir
+// RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-branchless=1 | FileCheck --match-full-lines %t/act.mlir
 // REQUIRES: arcilator-jit
 
 // The activity-driven evaluation (--activity) simulates exactly as the full

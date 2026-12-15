@@ -406,7 +406,9 @@ def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
       into the reader instead).
     - A write to a state, a memory, or such a value compares the new value with
       the old one and, if it differs, clears the flags of the regions that
-      read it (and of its other writers).
+      read it (and of its other writers). With `branchless=N`, a change that
+      clears at most N flags is applied without a branch: the value stored
+      unconditionally and each flag and-ed with the equality.
     - Each input that a region reads is compared with its value at the
       previous comparison, kept in a state, and clears the flags of its readers
       if it changed: on every evaluation, or, if only the regions of one clock
@@ -428,6 +430,10 @@ def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
   let options = [
     Option<"regionSize", "region-size", "unsigned", "48",
            "The size (ops) a region aims at">,
+    Option<"branchless", "branchless", "unsigned", "0",
+           "A change that clears at most this many flags is applied without "
+           "a branch: the value stored unconditionally, each flag and-ed with "
+           "the equality (0: always a branch)">,
     Option<"stats", "stats", "bool", "false",
            "Count each region's executions in a state named act$n<n>$w<ops>, "
            "and each change that clears flags in one named act$c<n>$<what>">,

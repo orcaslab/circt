@@ -99,6 +99,11 @@ struct ArcStateLoweringOptions
       *this, "activity-region-size",
       llvm::cl::desc("The size (ops) an activity region aims at"),
       llvm::cl::init(48)};
+  Option<unsigned> activityBranchless{
+      *this, "activity-branchless",
+      llvm::cl::desc("Apply a change that clears at most this many activity "
+                     "flags without a branch (0: always a branch)"),
+      llvm::cl::init(0)};
   Option<bool> activityStats{
       *this, "activity-stats",
       llvm::cl::desc("Count each activity region's executions in the state"),

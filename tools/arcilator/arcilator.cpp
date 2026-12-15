@@ -152,6 +152,12 @@ static llvm::cl::opt<unsigned> activityRegionSize(
     llvm::cl::desc("The size (ops) an activity region aims at"),
     llvm::cl::init(48), llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<unsigned> activityBranchless(
+    "activity-branchless",
+    llvm::cl::desc("With --activity: apply a change that clears at most this "
+                   "many flags without a branch (0: always a branch)"),
+    llvm::cl::init(0), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> activityStats(
     "activity-stats",
     llvm::cl::desc("Count each activity region's executions in the state"),
@@ -440,6 +446,7 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
   loweringOpt.activity = activity;
   loweringOpt.activityRegionSize = activityRegionSize;
   loweringOpt.activityStats = activityStats;
+  loweringOpt.activityBranchless = activityBranchless;
   populateArcStateLoweringPipeline(pm, loweringOpt);
 
   // Allocate states.
