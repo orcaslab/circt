@@ -24,6 +24,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Support/MemoryBuffer.h"
 #include "circt/Dialect/Arc/ArcOps.h"
 #include "circt/Dialect/Arc/ArcPasses.h"
 #include "circt/Dialect/Comb/CombOps.h"
@@ -96,6 +97,10 @@ struct ActivityPass : public arc::impl::ActivityPassBase<ActivityPass> {
   using ActivityPassBase::ActivityPassBase;
   void runOnOperation() override;
   friend struct ModelActivity;
+  /// From the profile: per model, the regions (numbered as a build without
+  /// the profile numbers its flags) executed at least `hot-rate` times per
+  /// cycle.
+  llvm::StringMap<DenseSet<unsigned>> hot;
 };
 
 /// The work on one model.
@@ -143,6 +148,15 @@ struct ModelActivity {
   Value changed(OpBuilder &builder, Location loc, Value a, Value b);
   void invalidateIf(OpBuilder &builder, Location loc,
                     ArrayRef<ActRegion *> targets, Value ne, const Twine &what);
+  /// The bits of integer state `s` that region `t` reads, if it reads it
+  /// only through bit extracts in its gate; else all of them.
+  APInt readMask(Value s, ActRegion *t, unsigned width);
+  /// Clears `full`'s flags, and each group's if the bits in its mask of
+  /// `diff` (new ^ old) are not all zero (bit-level splitting).
+  void invalidateSplit(
+      OpBuilder &builder, Location loc, ArrayRef<ActRegion *> full,
+      ArrayRef<std::pair<APInt, SmallVector<ActRegion *>>> groups, Value diff,
+      const Twine &what);
   bool branchless(ArrayRef<ActRegion *> targets) const {
     return pass.branchless && targets.size() <= pass.branchless;
   }
@@ -725,6 +739,47 @@ void ModelActivity::invalidateIf(OpBuilder &builder, Location loc,
   created.insert(StateWriteOp::create(builder, loc, counter, add));
 }
 
+APInt ModelActivity::readMask(Value s, ActRegion *t, unsigned width) {
+  APInt all = APInt::getAllOnes(width), mask(width, 0);
+  if (!t->gated || !t->ifOp)
+    return all;
+  bool any = false, whole = false;
+  t->ifOp.thenBlock()->walk([&](StateReadOp read) {
+    if (whole || read.getState() != s)
+      return;
+    any = true;
+    for (Operation *user : read->getUsers()) {
+      auto ex = dyn_cast<comb::ExtractOp>(user);
+      if (!ex) {
+        whole = true;
+        return;
+      }
+      unsigned w = cast<IntegerType>(ex.getType()).getWidth();
+      mask.setBits(ex.getLowBit(), ex.getLowBit() + w);
+    }
+  });
+  return any && !whole ? mask : all;
+}
+
+void ModelActivity::invalidateSplit(
+    OpBuilder &builder, Location loc, ArrayRef<ActRegion *> full,
+    ArrayRef<std::pair<APInt, SmallVector<ActRegion *>>> groups, Value diff,
+    const Twine &what) {
+  if (!full.empty())
+    invalidate(builder, loc, full, what);
+  for (auto &g : groups) {
+    auto m = hw::ConstantOp::create(builder, loc, g.first);
+    auto masked = comb::AndOp::create(builder, loc, diff, m);
+    auto zero = hw::ConstantOp::create(builder, loc, APInt(g.first.getBitWidth(), 0));
+    auto ne = comb::ICmpOp::create(builder, loc, comb::ICmpPredicate::ne, masked, zero);
+    for (Operation *x : {m.getOperation(), masked.getOperation(),
+                         zero.getOperation(), ne.getOperation()})
+      created.insert(x);
+    ++pass.numSplit;
+    invalidateIf(builder, loc, g.second, ne, what + "$bits");
+  }
+}
+
 /// A state or memory for a stats counter's name: its name, else its kind
 /// and its position among the model's allocations.
 std::string ModelActivity::describe(Value state) {
@@ -848,6 +903,21 @@ LogicalResult ModelActivity::run() {
           << v.getType() << " crosses regions; model left as it is";
       return success();
     }
+  }
+
+  // Regions the profile found executed about every cycle: not gated (their
+  // flag and the compares of what only they read would be overhead).
+  if (auto it = pass.hot.find(model.getSymName()); it != pass.hot.end()) {
+    unsigned candidate = 0;
+    for (auto &p : parts)
+      for (auto *r : p->regions)
+        if (r->gated) {
+          if (it->second.contains(candidate)) {
+            r->gated = false;
+            ++pass.numHot;
+          }
+          ++candidate;
+        }
   }
 
   // Flags.
@@ -1093,11 +1163,39 @@ LogicalResult ModelActivity::run() {
                        "w:" + (pass.stats ? describe(s) : ""));
           continue;
         }
+        // (bit-level splitting: a target that reads only some bits of an
+        // integer state is cleared only if one of those bits changed)
+        SmallVector<ActRegion *> full;
+        SmallVector<std::pair<APInt, SmallVector<ActRegion *>>> groups;
+        auto intType = dyn_cast<IntegerType>(val.getType());
+        for (auto *t : targets) {
+          if (!pass.splitBits || !intType || isa<MemoryWriteOp>(x)) {
+            full.push_back(t);
+            continue;
+          }
+          APInt m = readMask(s, t, intType.getWidth());
+          if (m.isAllOnes()) {
+            full.push_back(t);
+            continue;
+          }
+          auto it = llvm::find_if(groups, [&](auto &g) { return g.first == m; });
+          if (it == groups.end())
+            groups.push_back({m, {t}});
+          else
+            it->second.push_back(t);
+        }
         auto ifOp = scf::IfOp::create(b, loc, TypeRange{}, ne, false);
         created.insert(ifOp);
         x->moveBefore(ifOp.thenBlock()->getTerminator());
         b.setInsertionPoint(ifOp.thenBlock()->getTerminator());
-        invalidate(b, loc, targets, "w:" + (pass.stats ? describe(s) : ""));
+        if (groups.empty()) {
+          invalidate(b, loc, targets, "w:" + (pass.stats ? describe(s) : ""));
+          continue;
+        }
+        auto diff = comb::XorOp::create(b, loc, val, old);
+        created.insert(diff);
+        invalidateSplit(b, loc, full, groups, diff,
+                        "w:" + (pass.stats ? describe(s) : ""));
       }
     }
 
@@ -1239,6 +1337,26 @@ LogicalResult ModelActivity::run() {
 
 void ActivityPass::runOnOperation() {
   SymbolTable symbols(getOperation());
+  // The profile: lines `<model> <region> <executions per cycle>`.
+  if (!profile.empty()) {
+    auto buf = llvm::MemoryBuffer::getFile(profile);
+    if (!buf) {
+      getOperation().emitError("arc-activity: cannot read profile ") << profile;
+      return signalPassFailure();
+    }
+    SmallVector<StringRef> lines;
+    (*buf)->getBuffer().split(lines, '\n', -1, false);
+    for (auto line : lines) {
+      SmallVector<StringRef> f;
+      line.split(f, ' ', -1, false);
+      unsigned id;
+      double rate;
+      if (f.size() < 3 || f[1].getAsInteger(10, id) || f[2].getAsDouble(rate))
+        continue;
+      if (rate >= hotRate)
+        hot[f[0]].insert(id);
+    }
+  }
   for (auto model : getOperation().getOps<ModelOp>()) {
     ModelActivity activity(model, symbols, *this);
     if (failed(activity.run()))

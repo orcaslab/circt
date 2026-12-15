@@ -6,6 +6,8 @@
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=2 | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=2 --activity-branchless=8 | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-branchless=1 | FileCheck --match-full-lines %t/act.mlir
+// RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-split-bits | FileCheck --match-full-lines %t/act.mlir
+// RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-profile=%t/hot.txt --activity-hot-rate=0.5 | FileCheck --match-full-lines %t/act.mlir
 // REQUIRES: arcilator-jit
 
 // The activity-driven evaluation (--activity) simulates exactly as the full
@@ -14,6 +16,12 @@
 // calls into its result, comparisons of the outputs after the inputs change
 // and after each clock edge.
 
+//--- hot.txt
+Act 0 1.0
+Act 1 0.2
+Act 2 0.7
+Act 3 1.0
+Act 5 0.9
 //--- calls.c
 void bump(int a, int *r) { static int n; *r = a * 16 + (++n); }
 void look(int a, int *r) { static int n; *r = a + 256 * (++n); }
@@ -25,54 +33,62 @@ void look(int a, int *r) { static int n; *r = a + 256 * (++n); }
 // CHECK-NEXT: z = 00000031
 // CHECK-NEXT: w = 00000300
 // CHECK-NEXT: m = 08
+// CHECK-NEXT: q = 0a
 // CHECK-NEXT: x = 48
 // CHECK-NEXT: x = 48
 // CHECK-NEXT: y = 40
 // CHECK-NEXT: z = 00000032
 // CHECK-NEXT: w = 00000640
 // CHECK-NEXT: m = 08
+// CHECK-NEXT: q = 0a
 // CHECK-NEXT: x = 48
 // CHECK-NEXT: x = 48
 // CHECK-NEXT: y = 40
 // CHECK-NEXT: z = 00000032
 // CHECK-NEXT: w = 00000940
 // CHECK-NEXT: m = 48
+// CHECK-NEXT: q = 0a
 // CHECK-NEXT: x = 48
 // CHECK-NEXT: x = 48
 // CHECK-NEXT: y = 40
 // CHECK-NEXT: z = 00000032
 // CHECK-NEXT: w = 00000c40
 // CHECK-NEXT: m = 48
+// CHECK-NEXT: q = 0a
 // CHECK-NEXT: x = 4e
 // CHECK-NEXT: x = 4e
 // CHECK-NEXT: y = 40
 // CHECK-NEXT: z = 00000032
 // CHECK-NEXT: w = 00000f40
 // CHECK-NEXT: m = 48
+// CHECK-NEXT: q = 0a
 // CHECK-NEXT: x = 49
 // CHECK-NEXT: x = 18
 // CHECK-NEXT: y = 40
 // CHECK-NEXT: z = 00000093
 // CHECK-NEXT: w = 00001240
 // CHECK-NEXT: m = 4e
+// CHECK-NEXT: q = 00
 // CHECK-NEXT: x = 18
 // CHECK-NEXT: x = 89
 // CHECK-NEXT: y = 11
 // CHECK-NEXT: z = 00000094
 // CHECK-NEXT: w = 00001511
 // CHECK-NEXT: m = 4e
+// CHECK-NEXT: q = 00
 // CHECK-NEXT: x = 80
 // CHECK-NEXT: x = 80
 // CHECK-NEXT: y = 80
 // CHECK-NEXT: z = 00000094
 // CHECK-NEXT: w = 00001880
 // CHECK-NEXT: m = 08
+// CHECK-NEXT: q = 00
 
 sim.func.dpi @bump(in %a : i32, out r : i32)
 sim.func.dpi @look(in %a : i32, out r : i32)
 
 hw.module @Act(in %clk : i1, in %en : i1, in %a : i8, in %b : i8, in %waddr : i2, in %raddr : i2, in %we : i1,
-               out x : i8, out y : i8, out z : i32, out w : i32, out m : i8) {
+               out x : i8, out y : i8, out z : i32, out w : i32, out m : i8, out q : i8) {
   %clock = seq.to_clock %clk
   %true = hw.constant true
   %s = comb.add %a, %b : i8
@@ -92,7 +108,15 @@ hw.module @Act(in %clk : i1, in %en : i1, in %a : i8, in %b : i8, in %waddr : i2
   %mem = seq.firmem 0, 1, undefined, undefined : <4 x 8>
   seq.firmem.write_port %mem[%waddr] = %t, clock %clock enable %we : <4 x 8>
   %rd = seq.firmem.read_port %mem[%raddr], clock %clock enable %true : <4 x 8>
-  hw.output %t, %r2, %d, %e, %rd : i8, i8, i32, i32, i8
+  // a register whose readers read only some of its bits
+  %ab = comb.concat %a, %b : i8, i8
+  %r3 = seq.firreg %ab clock %clock : i16
+  %lo = comb.extract %r3 from 0 : (i16) -> i4
+  %hi = comb.extract %r3 from 12 : (i16) -> i4
+  %lo2 = comb.add %lo, %lo : i4
+  %hi3 = comb.mul %hi, %hi : i4
+  %q = comb.concat %hi3, %lo2 : i4, i4
+  hw.output %t, %r2, %d, %e, %rd, %q : i8, i8, i32, i32, i8, i8
 }
 
 func.func @cycle(%model : !arc.sim.instance<@Act>, %en : i1, %a : i8, %b : i8, %waddr : i2, %raddr : i2, %we : i1) {
@@ -116,11 +140,13 @@ func.func @cycle(%model : !arc.sim.instance<@Act>, %en : i1, %a : i8, %b : i8, %
   %z = arc.sim.get_port %model, "z" : i32, !arc.sim.instance<@Act>
   %w = arc.sim.get_port %model, "w" : i32, !arc.sim.instance<@Act>
   %m = arc.sim.get_port %model, "m" : i8, !arc.sim.instance<@Act>
+  %q = arc.sim.get_port %model, "q" : i8, !arc.sim.instance<@Act>
   arc.sim.emit "x", %x : i8
   arc.sim.emit "y", %y : i8
   arc.sim.emit "z", %z : i32
   arc.sim.emit "w", %w : i32
   arc.sim.emit "m", %m : i8
+  arc.sim.emit "q", %q : i8
   return
 }
 

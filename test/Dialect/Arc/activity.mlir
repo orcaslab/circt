@@ -1,6 +1,10 @@
 // RUN: circt-opt %s --arc-activity="region-size=2" | FileCheck %s
 // RUN: circt-opt %s --arc-activity="region-size=2 stats=true" | FileCheck %s --check-prefix=STATS
 // RUN: circt-opt %s --arc-activity="region-size=2 branchless=8" | FileCheck %s --check-prefix=BL
+// RUN: echo "Basic 0 1.0" > %t.prof
+// RUN: echo "Basic 2 0.1" >> %t.prof
+// RUN: circt-opt %s --arc-activity="region-size=2 profile=%t.prof hot-rate=0.5" | FileCheck %s --check-prefix=PROF
+// RUN: circt-opt %s --arc-activity="region-size=2 split-bits=true" | FileCheck %s
 
 // The regions of a model, each under a flag (`act$<n>`, set while clean),
 // executed only once a value they read changed: an input (compared with its
@@ -15,6 +19,13 @@ func.func private @memoized(%arg0: i8) -> i8
 // one of the evaluations, and one per change that clears flags.
 // With branchless=8, a change is applied without a branch: the value stored
 // unconditionally, each flag it clears and-ed with the equality.
+// With a profile, a region it found executed at least hot-rate times per
+// cycle (the first; numbered as without the profile) is not gated: one flag
+// fewer (without it, that region's flag is act$0's, an idle one, removed).
+// PROF-LABEL: arc.model @Basic
+// PROF: arc.alloc_state %arg0 {name = "act$0"}
+// PROF: arc.alloc_state %arg0 {name = "act$2"}
+// PROF-NOT: name = "act$3"
 // BL-LABEL: arc.model @Basic
 // BL: [[NOW:%.+]] = arc.state_read %in_b : <i8>
 // BL: [[PREV:%.+]] = arc.state_read [[LAST:%.+]] : <i8>

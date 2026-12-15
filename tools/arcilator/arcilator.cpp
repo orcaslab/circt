@@ -158,6 +158,25 @@ static llvm::cl::opt<unsigned> activityBranchless(
                    "many flags without a branch (0: always a branch)"),
     llvm::cl::init(0), llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<bool> activitySplitBits(
+    "activity-split-bits",
+    llvm::cl::desc("With --activity: clear a region that reads only some bits "
+                   "of a state only if one of them changed"),
+    llvm::cl::init(false), llvm::cl::cat(mainCategory));
+
+static llvm::cl::opt<std::string> activityProfile(
+    "activity-profile",
+    llvm::cl::desc("With --activity: a profile (lines `<model> <region> "
+                   "<executions per cycle>`); the regions executed about every "
+                   "cycle are not gated"),
+    llvm::cl::init(""), llvm::cl::cat(mainCategory));
+
+static llvm::cl::opt<double> activityHotRate(
+    "activity-hot-rate",
+    llvm::cl::desc("With --activity-profile: the executions per cycle from "
+                   "which a region is not gated"),
+    llvm::cl::init(0.9), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> activityStats(
     "activity-stats",
     llvm::cl::desc("Count each activity region's executions in the state"),
@@ -447,6 +466,9 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
   loweringOpt.activityRegionSize = activityRegionSize;
   loweringOpt.activityStats = activityStats;
   loweringOpt.activityBranchless = activityBranchless;
+  loweringOpt.activitySplitBits = activitySplitBits;
+  loweringOpt.activityProfile = activityProfile;
+  loweringOpt.activityHotRate = activityHotRate;
   populateArcStateLoweringPipeline(pm, loweringOpt);
 
   // Allocate states.

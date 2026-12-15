@@ -434,6 +434,16 @@ def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
            "A change that clears at most this many flags is applied without "
            "a branch: the value stored unconditionally, each flag and-ed with "
            "the equality (0: always a branch)">,
+    Option<"profile", "profile", "std::string", "\"\"",
+           "A profile of a build without it: lines `<model> <region> "
+           "<executions per cycle>`; the regions executed at least hot-rate "
+           "times per cycle are not gated">,
+    Option<"hotRate", "hot-rate", "double", "0.9",
+           "The executions per cycle from which a profiled region is not "
+           "gated">,
+    Option<"splitBits", "split-bits", "bool", "false",
+           "Clear a region that reads only some bits of an integer state "
+           "(through extracts) only if one of those bits changed">,
     Option<"stats", "stats", "bool", "false",
            "Count each region's executions in a state named act$n<n>$w<ops>, "
            "and each change that clears flags in one named act$c<n>$<what>">,
@@ -447,6 +457,8 @@ def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
     Statistic<"numInputsInEdge", "inputs-in-edge", "Inputs compared in a clock edge only">,
     Statistic<"numSunk", "sunk", "Ops moved into the clock edge that reads them">,
     Statistic<"numIdle", "idle", "Regions removed with nothing left to execute">,
+    Statistic<"numSplit", "split", "Changes split by the bits their readers read">,
+    Statistic<"numHot", "hot", "Regions not gated, executed about every cycle in the profile">,
   ];
 }
 

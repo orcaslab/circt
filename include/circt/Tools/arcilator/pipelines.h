@@ -104,6 +104,21 @@ struct ArcStateLoweringOptions
       llvm::cl::desc("Apply a change that clears at most this many activity "
                      "flags without a branch (0: always a branch)"),
       llvm::cl::init(0)};
+  Option<bool> activitySplitBits{
+      *this, "activity-split-bits",
+      llvm::cl::desc("Clear an activity region that reads only some bits of "
+                     "a state only if one of them changed"),
+      llvm::cl::init(false)};
+  Option<std::string> activityProfile{
+      *this, "activity-profile",
+      llvm::cl::desc("An activity profile (lines `<model> <region> <executions "
+                     "per cycle>`): the regions executed about every cycle "
+                     "are not gated")};
+  Option<double> activityHotRate{
+      *this, "activity-hot-rate",
+      llvm::cl::desc("Executions per cycle from which a profiled region is "
+                     "not gated"),
+      llvm::cl::init(0.9)};
   Option<bool> activityStats{
       *this, "activity-stats",
       llvm::cl::desc("Count each activity region's executions in the state"),
