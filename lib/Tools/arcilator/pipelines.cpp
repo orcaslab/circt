@@ -126,6 +126,10 @@ void circt::populateArcStateLoweringPipeline(
   pm.addPass(createCSEPass());
   pm.addPass(arc::createArcCanonicalizer());
   pm.addPass(arc::createLowerCoroutinesPass());
+  // (before the activity pass: its state is then one of the model's, at the
+  // same offset in the objects with and without activity)
+  if (options.markMemoryWrites)
+    pm.addPass(arc::createMarkMemoryWrites());
   if (options.activity) {
     arc::ActivityPassOptions opts;
     opts.regionSize = options.activityRegionSize;

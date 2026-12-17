@@ -7,6 +7,8 @@
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=2 --activity-branchless=8 | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-branchless=1 | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-split-bits | FileCheck --match-full-lines %t/act.mlir
+// RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --mark-memory-writes | FileCheck --match-full-lines %t/act.mlir
+// RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --mark-memory-writes --activity --activity-region-size=1 | FileCheck --match-full-lines %t/act.mlir
 // RUN: arcilator %t/act.mlir --run --jit-entry=main --shared-libs=%t/calls.so --activity --activity-region-size=1 --activity-profile=%t/hot.txt --activity-hot-rate=0.5 | FileCheck --match-full-lines %t/act.mlir
 // REQUIRES: arcilator-jit
 

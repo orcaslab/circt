@@ -23,6 +23,7 @@ add_circt_dialect_library(CIRCTArcTransforms
   LowerVectorizations.cpp
   LowerVerifSimulations.cpp
   MakeTables.cpp
+  MarkMemoryWrites.cpp
   MergeIfs.cpp
   MergeTaps.cpp
   MuxToControlFlow.cpp

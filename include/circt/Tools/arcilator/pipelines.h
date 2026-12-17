@@ -104,6 +104,11 @@ struct ArcStateLoweringOptions
       llvm::cl::desc("Apply a change that clears at most this many activity "
                      "flags without a branch (0: always a branch)"),
       llvm::cl::init(0)};
+  Option<bool> markMemoryWrites{
+      *this, "mark-memory-writes",
+      llvm::cl::desc("Flag in a state (mem$written) whether an evaluation "
+                     "wrote a memory"),
+      llvm::cl::init(false)};
   Option<bool> activitySplitBits{
       *this, "activity-split-bits",
       llvm::cl::desc("Clear an activity region that reads only some bits of "

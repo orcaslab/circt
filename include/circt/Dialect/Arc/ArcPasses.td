@@ -381,6 +381,17 @@ def MakeTables : Pass<"arc-make-tables", "mlir::ModuleOp"> {
   let dependentDialects = ["arc::ArcDialect"];
 }
 
+def MarkMemoryWrites : Pass<"arc-mark-memory-writes", "mlir::ModuleOp"> {
+  let summary = "Flag in a state whether a model wrote a memory";
+  let description = [{
+    Gives every `arc.model` that writes a memory a state named `mem$written`
+    (i1), after its other states, that each executed `arc.memory_write` sets
+    to 1. The model never clears it; its driver does, and so learns whether an
+    evaluation wrote a memory without comparing the memory's contents.
+  }];
+  let dependentDialects = ["hw::HWDialect"];
+}
+
 def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
   let summary = "Evaluate only the regions of a model whose inputs changed";
   let description = [{

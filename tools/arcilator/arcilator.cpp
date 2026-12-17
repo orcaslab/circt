@@ -158,6 +158,12 @@ static llvm::cl::opt<unsigned> activityBranchless(
                    "many flags without a branch (0: always a branch)"),
     llvm::cl::init(0), llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<bool> markMemoryWrites(
+    "mark-memory-writes",
+    llvm::cl::desc("Give a model that writes a memory a state mem$written "
+                   "that every memory write sets (its driver clears it)"),
+    llvm::cl::init(false), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> activitySplitBits(
     "activity-split-bits",
     llvm::cl::desc("With --activity: clear a region that reads only some bits "
@@ -467,6 +473,7 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
   loweringOpt.activityStats = activityStats;
   loweringOpt.activityBranchless = activityBranchless;
   loweringOpt.activitySplitBits = activitySplitBits;
+  loweringOpt.markMemoryWrites = markMemoryWrites;
   loweringOpt.activityProfile = activityProfile;
   loweringOpt.activityHotRate = activityHotRate;
   populateArcStateLoweringPipeline(pm, loweringOpt);
