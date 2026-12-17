@@ -1,5 +1,9 @@
 // RUN: circt-opt %s --lower-arc-to-llvm | FileCheck %s
 
+// The read-only globals of @ArrayRefConstTable and @ArrayRefConstNarrow (below).
+// CHECK-DAG: llvm.mlir.global internal unnamed_addr constant @[[TAB:_arrayref_const[_0-9]*]]("\05\00\04\03\02\01") {addr_space = 0 : i32, alignment = 4 : i64}
+// CHECK-DAG: llvm.mlir.global internal unnamed_addr constant @[[TAB4:_arrayref_const[_0-9]*]]("\01\02\03\04") {addr_space = 0 : i32, alignment = 4 : i64}
+
 // CHECK-LABEL: @Types
 // CHECK-SAME: %arg0: !llvm.ptr {llvm.dereferenceable = 8 : i64}
 // CHECK-SAME: -> !llvm.ptr
@@ -186,3 +190,47 @@ func.func @ArrayRefInitZeroArray() -> !arc.arrayref<2x!hw.array<1xi32>> {
   return %0 : !arc.arrayref<2x!hw.array<1xi32>>
 }
 
+
+// An initialized array that is only read (a lookup table) is a read-only
+// global, not a stack buffer initialized on every call; the same contents
+// share one global. Element i of the attribute (the most significant first)
+// is at element index N-1-i, each element little endian in its stride.
+// CHECK-LABEL: @ArrayRefConstTable
+// CHECK-NOT: llvm.alloca
+// CHECK: llvm.mlir.addressof @[[TAB]]
+// CHECK-NOT: llvm.alloca
+// CHECK: llvm.mlir.addressof @[[TAB]]
+// CHECK-NOT: llvm.store
+// CHECK: return
+func.func @ArrayRefConstTable(%idx: index) -> (i16, i16) {
+  %0 = arc.arrayref.alloc init([258 : i16, 772 : i16, 5 : i16]) : !arc.arrayref<3xi16>
+  %1 = arc.arrayref.get %0[%idx] : !arc.arrayref<3xi16> -> i16
+  %2 = arc.arrayref.alloc init([258 : i16, 772 : i16, 5 : i16]) : !arc.arrayref<3xi16>
+  %3 = arc.arrayref.slice %2[%idx] : (!arc.arrayref<3xi16>) -> !arc.arrayref<2xi16>
+  %c0 = arith.constant 0 : index
+  %4 = arc.arrayref.get %3[%c0] : !arc.arrayref<2xi16> -> i16
+  return %1, %4 : i16, i16
+}
+
+// Elements narrower than a byte take a byte each.
+// CHECK-LABEL: @ArrayRefConstNarrow
+// CHECK: llvm.mlir.addressof @[[TAB4]]
+func.func @ArrayRefConstNarrow(%idx: index) -> i4 {
+  %0 = arc.arrayref.alloc init([4 : i4, 3 : i4, 2 : i4, 1 : i4]) : !arc.arrayref<4xi4>
+  %1 = arc.arrayref.get %0[%idx] : !arc.arrayref<4xi4> -> i4
+  return %1 : i4
+}
+
+// Written (inject in place), or escaping (returned, or the destination of a
+// copy): a stack buffer as before.
+// CHECK-LABEL: @ArrayRefInitWritten
+// CHECK: llvm.alloca
+// CHECK: llvm.alloca
+func.func @ArrayRefInitWritten(%idx: index, %v: i32, %dst: !arc.arrayref<2xi32>) -> i32 {
+  %0 = arc.arrayref.alloc init([1 : i32, 2 : i32]) : !arc.arrayref<2xi32>
+  %1 = arc.arrayref.inject %0[%idx], %v : !arc.arrayref<2xi32>, i32 -> !arc.arrayref<2xi32>
+  %2 = arc.arrayref.get %1[%idx] : !arc.arrayref<2xi32> -> i32
+  %3 = arc.arrayref.alloc init([3 : i32, 4 : i32]) : !arc.arrayref<2xi32>
+  %4 = arc.arrayref.copy %3 = %dst : !arc.arrayref<2xi32>
+  return %2 : i32
+}

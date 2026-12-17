@@ -1408,8 +1408,35 @@ size_t computeElementByteWidth(ArrayRefType arrayRefType) {
   return llvm::divideCeil(elementBitWidth, 8);
 }
 
+/// Whether the contents of an arrayref are never written through `value`: it
+/// is only read (`arc.arrayref.get`, `arc.arrayref.to_array`, the source of an
+/// `arc.arrayref.copy`), directly or through slices of it.
+static bool isOnlyRead(Value value) {
+  for (OpOperand &use : value.getUses()) {
+    Operation *user = use.getOwner();
+    if (isa<ArrayRefGetOp, ArrayRefToArrayOp>(user))
+      continue;
+    if (auto copy = dyn_cast<ArrayRefCopyOp>(user);
+        copy && use.get() == copy.getSource() && copy.getInput() != value)
+      continue;
+    if (auto slice = dyn_cast<ArrayRefSliceOp>(user);
+        slice && isOnlyRead(slice.getOutput()))
+      continue;
+    return false;
+  }
+  return true;
+}
+
 struct ArrayRefAllocOpLowering : public OpConversionPattern<ArrayRefAllocOp> {
-  using OpConversionPattern::OpConversionPattern;
+  /// `constants`: the initialized allocations whose contents are never
+  /// written (`isOnlyRead`, found before the conversion changes their users):
+  /// each is a read-only global of its initial contents in place of a stack
+  /// buffer initialized on every execution; `globals` names those.
+  ArrayRefAllocOpLowering(const TypeConverter &converter, MLIRContext *context,
+                          const DenseSet<Operation *> &constants,
+                          Namespace &globals)
+      : OpConversionPattern(converter, context), constants(constants),
+        globals(globals) {}
 
   LogicalResult
   matchAndRewrite(ArrayRefAllocOp op, OpAdaptor adaptor,
@@ -1418,10 +1445,16 @@ struct ArrayRefAllocOpLowering : public OpConversionPattern<ArrayRefAllocOp> {
     auto i8Ty = rewriter.getI8Type();
     ArrayRefType arrayRefType = op.getType();
     size_t byteWidth = computeByteWidth(arrayRefType);
+    size_t alignment = computeAllocaAlignment(arrayRefType, op);
+
+    if (op.getInitAttr() && constants.contains(op)) {
+      auto global = getConstantGlobal(rewriter, op, byteWidth, alignment);
+      rewriter.replaceOpWithNewOp<LLVM::AddressOfOp>(op, global);
+      return success();
+    }
+
     auto size = LLVM::ConstantOp::create(rewriter, op.getLoc(),
                                          rewriter.getI64Type(), byteWidth);
-
-    size_t alignment = computeAllocaAlignment(arrayRefType, op);
     auto alloc = LLVM::AllocaOp::create(rewriter, op.getLoc(), ptrTy, i8Ty,
                                         size, alignment);
 
@@ -1484,8 +1517,58 @@ struct ArrayRefAllocOpLowering : public OpConversionPattern<ArrayRefAllocOp> {
     }
   }
 
+  /// The read-only global holding the initial contents of `op`, laid out as
+  /// `initializeArray` stores them (element i of the attribute, the most
+  /// significant first, at element index N-1-i, each little endian in its
+  /// stride); one global per type and contents.
+  LLVM::GlobalOp getConstantGlobal(ConversionPatternRewriter &rewriter,
+                                   ArrayRefAllocOp op, size_t byteWidth,
+                                   size_t alignment) const {
+    ArrayRefType arrayRefType = op.getType();
+    ArrayAttr initAttr = op.getInitAttr();
+    auto key = std::make_pair(Type(arrayRefType), initAttr);
+    if (auto it = constantGlobals.find(key); it != constantGlobals.end())
+      return it->second;
+    size_t numElements = arrayRefType.getNumElements();
+    size_t elemByteWidth = computeElementByteWidth(arrayRefType);
+    SmallVector<char> bytes(byteWidth, 0);
+    for (size_t i = 0; i < numElements; ++i) {
+      APInt value = cast<IntegerAttr>(initAttr[i]).getValue();
+      size_t base = (numElements - i - 1) * elemByteWidth;
+      for (size_t b = 0; b < elemByteWidth && b * 8 < value.getBitWidth(); ++b)
+        bytes[base + b] = static_cast<char>(
+            value.extractBitsAsZExtValue(
+                std::min<unsigned>(8, value.getBitWidth() - b * 8), b * 8));
+    }
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(
+        op->getParentOfType<mlir::ModuleOp>().getBody());
+    auto type = LLVM::LLVMArrayType::get(rewriter.getI8Type(), byteWidth);
+    auto global = LLVM::GlobalOp::create(
+        rewriter, op.getLoc(), type, /*isConstant=*/true,
+        LLVM::Linkage::Internal, globals.newName("_arrayref_const"),
+        rewriter.getStringAttr(StringRef(bytes.data(), bytes.size())),
+        alignment);
+    global.setUnnamedAddr(LLVM::UnnamedAddr::Global);
+    constantGlobals[key] = global;
+    return global;
+  }
+
+  /// Whether an alloc can become a read-only global: initialized with
+  /// integers, its contents never written.
+  static bool canBeConstant(ArrayRefAllocOp op) {
+    return op.getInitAttr() &&
+           isa<IntegerType>(op.getType().getElementType()) &&
+           llvm::all_of(op.getInitAttr(),
+                        [](Attribute a) { return isa<IntegerAttr>(a); }) &&
+           isOnlyRead(op.getOutput());
+  }
+
 private:
   mutable DenseMap<ArrayRefType, size_t> alignmentCache;
+  const DenseSet<Operation *> &constants;
+  Namespace &globals;
+  mutable DenseMap<std::pair<Type, ArrayAttr>, LLVM::GlobalOp> constantGlobals;
 };
 
 struct ArrayRefCreateOpLowering : public OpConversionPattern<ArrayRefCreateOp> {
@@ -1764,6 +1847,14 @@ void LowerArcToLLVMPass::runOnOperation() {
   cache.addDefinitions(getOperation());
   globals.add(cache);
 
+  // The initialized arrays never written (a lookup table, an aggregate
+  // constant): read-only globals (ArrayRefAllocOpLowering).
+  DenseSet<Operation *> constantArrays;
+  getOperation().walk([&](ArrayRefAllocOp op) {
+    if (ArrayRefAllocOpLowering::canBeConstant(op))
+      constantArrays.insert(op);
+  });
+
   // Setup the conversion target. Explicitly mark `scf.yield` legal since it
   // does not have a conversion itself, which would cause it to fail
   // legalization and for the conversion to abort. (It relies on its parent op's
@@ -1880,7 +1971,6 @@ void LowerArcToLLVMPass::runOnOperation() {
     TimeToIntOpLowering,
     ZeroCountOpLowering,
     ArrayRefCreateOpLowering,
-    ArrayRefAllocOpLowering,
     ArrayRefGetOpLowering,
     ArrayRefInjectOpLowering,
     ArrayRefSliceOpLowering,
@@ -1890,6 +1980,8 @@ void LowerArcToLLVMPass::runOnOperation() {
     ArrayRefFromArrayOpLowering
   >(converter, &getContext());
   // clang-format on
+  patterns.add<ArrayRefAllocOpLowering>(converter, &getContext(),
+                                        constantArrays, globals);
   patterns.add<ExecuteOp>(convert);
   patterns.add<sim::DPICallOp>(convert);
 
