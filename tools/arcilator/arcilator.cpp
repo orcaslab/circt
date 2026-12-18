@@ -164,6 +164,12 @@ static llvm::cl::opt<bool> markMemoryWrites(
                    "that every memory write sets (its driver clears it)"),
     llvm::cl::init(false), llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<bool> activityPacked(
+    "activity-packed",
+    llvm::cl::desc("With --activity: pack the flags 64 to a word; a change "
+                   "clears its targets with one and-not per word"),
+    llvm::cl::init(false), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> activitySplitBits(
     "activity-split-bits",
     llvm::cl::desc("With --activity: clear a region that reads only some bits "
@@ -473,6 +479,7 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
   loweringOpt.activityStats = activityStats;
   loweringOpt.activityBranchless = activityBranchless;
   loweringOpt.activitySplitBits = activitySplitBits;
+  loweringOpt.activityPacked = activityPacked;
   loweringOpt.markMemoryWrites = markMemoryWrites;
   loweringOpt.activityProfile = activityProfile;
   loweringOpt.activityHotRate = activityHotRate;

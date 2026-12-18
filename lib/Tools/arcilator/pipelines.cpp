@@ -136,6 +136,7 @@ void circt::populateArcStateLoweringPipeline(
     opts.stats = options.activityStats;
     opts.branchless = options.activityBranchless;
     opts.splitBits = options.activitySplitBits;
+    opts.packed = options.activityPacked;
     opts.profile = options.activityProfile;
     opts.hotRate = options.activityHotRate;
     pm.addPass(arc::createActivityPass(opts));

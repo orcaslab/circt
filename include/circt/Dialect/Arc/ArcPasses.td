@@ -452,6 +452,10 @@ def ActivityPass : Pass<"arc-activity", "mlir::ModuleOp"> {
     Option<"hotRate", "hot-rate", "double", "0.9",
            "The executions per cycle from which a profiled region is not "
            "gated">,
+    Option<"packed", "packed", "bool", "false",
+           "Pack the flags 64 to an i64 state (act$<word>): a change clears "
+           "its targets with one and-not per word they share, without a "
+           "branch with `branchless`">,
     Option<"splitBits", "split-bits", "bool", "false",
            "Clear a region that reads only some bits of an integer state "
            "(through extracts) only if one of those bits changed">,

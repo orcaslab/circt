@@ -67,7 +67,8 @@ struct ActRegion {
   unsigned id = 0;     // the flag's number (gated)
   unsigned weight = 0; // ops
   unsigned start = 0;  // global position of its first op
-  Value flag;          // `!arc.state<i1>`, set when clean
+  Value flag;          // `!arc.state<i1>`, set when clean; packed: its word
+  unsigned bit = 0;    // packed: its bit in `flag` (`!arc.state<i64>`)
   Value counter;       // stats
   scf::IfOp ifOp;      // the gate, once built
 };
@@ -162,6 +163,10 @@ struct ModelActivity {
   }
   void invalidate(OpBuilder &builder, Location loc, ArrayRef<ActRegion *> targets,
                   const Twine &what);
+  /// Packed flags: clears the bits of `targets` (if `ne` holds, without a
+  /// branch, when given), one and-not per word they share.
+  void clearPacked(OpBuilder &builder, Location loc,
+                   ArrayRef<ActRegion *> targets, Value ne);
   std::string describe(Value state);
   unsigned numChangeCounters = 0;
 };
@@ -688,13 +693,51 @@ Value ModelActivity::changed(OpBuilder &builder, Location loc, Value a,
   return ne;
 }
 
+void ModelActivity::clearPacked(OpBuilder &builder, Location loc,
+                                ArrayRef<ActRegion *> targets, Value ne) {
+  llvm::MapVector<Value, APInt> words;
+  for (auto *t : targets) {
+    auto it = words.try_emplace(t->flag, APInt(64, 0)).first;
+    it->second.setBit(t->bit);
+  }
+  auto i64 = builder.getI64Type();
+  for (auto &[word, mask] : words) {
+    Value keep;
+    if (ne) {
+      // ~(mask & sext(ne)): all ones unless ne
+      auto m = hw::ConstantOp::create(builder, loc, mask);
+      auto rep = comb::ReplicateOp::create(builder, loc, i64, ne);
+      auto sel = comb::AndOp::create(builder, loc, m, rep);
+      auto ones = hw::ConstantOp::create(builder, loc, APInt::getAllOnes(64));
+      auto inv = comb::XorOp::create(builder, loc, sel, ones);
+      for (Operation *x : {m.getOperation(), rep.getOperation(),
+                           sel.getOperation(), ones.getOperation(),
+                           inv.getOperation()})
+        created.insert(x);
+      keep = inv;
+    } else {
+      auto inv = hw::ConstantOp::create(builder, loc, ~mask);
+      created.insert(inv);
+      keep = inv;
+    }
+    auto w = StateReadOp::create(builder, loc, word);
+    auto nw = comb::AndOp::create(builder, loc, w, keep);
+    created.insert(w);
+    created.insert(nw);
+    created.insert(StateWriteOp::create(builder, loc, word, nw));
+  }
+}
+
 /// Clears the flags of `targets`. With stats, also counts the change in a
 /// state named act$c<n>$<what>$t<targets>.
 void ModelActivity::invalidate(OpBuilder &builder, Location loc,
                                ArrayRef<ActRegion *> targets,
                                const Twine &what) {
-  for (auto *t : targets)
-    created.insert(StateWriteOp::create(builder, loc, t->flag, falseVal));
+  if (pass.packed)
+    clearPacked(builder, loc, targets, Value());
+  else
+    for (auto *t : targets)
+      created.insert(StateWriteOp::create(builder, loc, t->flag, falseVal));
   if (!pass.stats)
     return;
   Value counter = newState(builder.getI64Type(),
@@ -714,14 +757,18 @@ void ModelActivity::invalidate(OpBuilder &builder, Location loc,
 void ModelActivity::invalidateIf(OpBuilder &builder, Location loc,
                                  ArrayRef<ActRegion *> targets, Value ne,
                                  const Twine &what) {
-  auto eq = comb::XorOp::create(builder, loc, ne, trueVal);
-  created.insert(eq);
-  for (auto *t : targets) {
-    auto f = StateReadOp::create(builder, loc, t->flag);
-    auto nf = comb::AndOp::create(builder, loc, f, eq);
-    created.insert(f);
-    created.insert(nf);
-    created.insert(StateWriteOp::create(builder, loc, t->flag, nf));
+  if (pass.packed) {
+    clearPacked(builder, loc, targets, ne);
+  } else {
+    auto eq = comb::XorOp::create(builder, loc, ne, trueVal);
+    created.insert(eq);
+    for (auto *t : targets) {
+      auto f = StateReadOp::create(builder, loc, t->flag);
+      auto nf = comb::AndOp::create(builder, loc, f, eq);
+      created.insert(f);
+      created.insert(nf);
+      created.insert(StateWriteOp::create(builder, loc, t->flag, nf));
+    }
   }
   if (!pass.stats)
     return;
@@ -922,12 +969,21 @@ LogicalResult ModelActivity::run() {
 
   // Flags.
   unsigned nflags = 0;
+  SmallVector<Value> words; // packed: the flag words
   for (auto &p : parts)
     for (auto *r : p->regions)
       if (r->gated) {
         r->id = nflags++;
-        r->flag = newState(OpBuilder(model).getI1Type(),
-                           ("act$" + Twine(r->id)).str());
+        if (pass.packed) {
+          if (r->id / 64 >= words.size())
+            words.push_back(newState(OpBuilder(model).getI64Type(),
+                                     ("act$" + Twine(words.size())).str()));
+          r->flag = words[r->id / 64];
+          r->bit = r->id % 64;
+        } else {
+          r->flag = newState(OpBuilder(model).getI1Type(),
+                             ("act$" + Twine(r->id)).str());
+        }
         if (pass.stats)
           r->counter = newState(OpBuilder(model).getI64Type(),
                                 ("act$n" + Twine(r->id) + "$w" +
@@ -1026,13 +1082,36 @@ LogicalResult ModelActivity::run() {
       else
         b.setInsertionPointToEnd(block);
       auto flag = StateReadOp::create(b, loc, r->flag);
-      auto dirty = comb::XorOp::create(b, loc, flag, trueVal);
-      auto ifOp = scf::IfOp::create(b, loc, TypeRange{}, dirty, false);
       created.insert(flag);
-      created.insert(dirty);
+      Value dirty;
+      if (pass.packed) {
+        auto bitv = hw::ConstantOp::create(b, loc, APInt(64, 1).shl(r->bit));
+        auto zero = hw::ConstantOp::create(b, loc, APInt(64, 0));
+        auto set = comb::AndOp::create(b, loc, flag, bitv);
+        auto ne = comb::ICmpOp::create(b, loc, comb::ICmpPredicate::eq, set, zero);
+        for (Operation *x : {bitv.getOperation(), zero.getOperation(),
+                             set.getOperation(), ne.getOperation()})
+          created.insert(x);
+        dirty = ne;
+      } else {
+        auto x = comb::XorOp::create(b, loc, flag, trueVal);
+        created.insert(x);
+        dirty = x;
+      }
+      auto ifOp = scf::IfOp::create(b, loc, TypeRange{}, dirty, false);
       r->ifOp = ifOp;
       b.setInsertionPoint(ifOp.thenBlock()->getTerminator());
-      created.insert(StateWriteOp::create(b, loc, r->flag, trueVal));
+      if (pass.packed) {
+        auto w = StateReadOp::create(b, loc, r->flag);
+        auto bitv = hw::ConstantOp::create(b, loc, APInt(64, 1).shl(r->bit));
+        auto nw = comb::OrOp::create(b, loc, w, bitv);
+        for (Operation *x : {w.getOperation(), bitv.getOperation(),
+                             nw.getOperation()})
+          created.insert(x);
+        created.insert(StateWriteOp::create(b, loc, r->flag, nw));
+      } else {
+        created.insert(StateWriteOp::create(b, loc, r->flag, trueVal));
+      }
       if (r->counter) {
         auto n = StateReadOp::create(b, loc, r->counter);
         auto one = hw::ConstantOp::create(b, loc, b.getI64Type(), 1);
@@ -1292,13 +1371,33 @@ LogicalResult ModelActivity::run() {
           return true;
         if (auto w = dyn_cast<StateWriteOp>(op))
           return w.getState() == r->flag || w.getState() == r->counter;
-        return isa<StateReadOp>(op) && cast<StateReadOp>(op).getState() ==
-                                           r->counter;
+        return isa<StateReadOp>(op) &&
+               (cast<StateReadOp>(op).getState() == r->counter ||
+                (pass.packed && cast<StateReadOp>(op).getState() == r->flag));
       });
       if (!idle)
         continue;
       Value cond = r->ifOp.getCondition();
       r->ifOp.erase();
+      if (pass.packed) {
+        // Its test of the word goes; the word stays (other regions' bits),
+        // and so do the clears of its bit (no effect on the others).
+        SmallVector<Operation *> dead;
+        if (auto *d = cond.getDefiningOp())
+          dead.push_back(d);
+        while (!dead.empty()) {
+          Operation *d = dead.pop_back_val();
+          if (!d->use_empty() || d->getNumRegions() ||
+              !(isa<StateReadOp>(d) || isMemoryEffectFree(d)))
+            continue;
+          for (auto operand : d->getOperands())
+            if (auto *o = operand.getDefiningOp())
+              dead.push_back(o);
+          d->erase();
+        }
+        ++pass.numIdle;
+        continue;
+      }
       if (auto *x = cond.getDefiningOp(); x && x->use_empty()) {
         Value f = x->getOperand(0);
         x->erase();

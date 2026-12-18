@@ -5,6 +5,7 @@
 // RUN: echo "Basic 2 0.1" >> %t.prof
 // RUN: circt-opt %s --arc-activity="region-size=2 profile=%t.prof hot-rate=0.5" | FileCheck %s --check-prefix=PROF
 // RUN: circt-opt %s --arc-activity="region-size=2 split-bits=true" | FileCheck %s
+// RUN: circt-opt %s --arc-activity="region-size=2 packed=true branchless=8" | FileCheck %s --check-prefix=PACKED
 
 // The regions of a model, each under a flag (`act$<n>`, set while clean),
 // executed only once a value they read changed: an input (compared with its
@@ -36,6 +37,23 @@ func.func private @memoized(%arg0: i8) -> i8
 // BL: [[NF:%.+]] = comb.and [[F]], [[EQ]] : i1
 // BL: arc.state_write [[FLAG]] = [[NF]] : <i1>
 // BL-NOT: scf.if [[NE]]
+
+// Packed: the flags are bits of `act$<n>` words; a change clears its targets'
+// bits with one and-not per word (branchless: the mask and-ed with the change).
+// PACKED-LABEL: arc.model @Basic
+// PACKED: [[W:%.+]] = arc.alloc_state %arg0 {name = "act$0"} : (!arc.storage) -> !arc.state<i64>
+// PACKED: [[NE:%.+]] = comb.icmp ne
+// PACKED: [[R:%.+]] = comb.replicate [[NE]] : (i1) -> i64
+// PACKED: [[M:%.+]] = comb.and %c{{.+}}, [[R]] : i64
+// PACKED: [[INV:%.+]] = comb.xor [[M]], %c-1_i64 : i64
+// PACKED: [[OLD:%.+]] = arc.state_read [[W]] : <i64>
+// PACKED: [[NEW:%.+]] = comb.and [[OLD]], [[INV]] : i64
+// PACKED: arc.state_write [[W]] = [[NEW]] : <i64>
+// PACKED: [[G:%.+]] = comb.and {{%.+}}, %c{{[0-9]+}}_i64 : i64
+// PACKED: [[D:%.+]] = comb.icmp eq [[G]], %c0_i64{{.*}} : i64
+// PACKED: scf.if [[D]] {
+// PACKED: [[S:%.+]] = arc.state_read [[W]] : <i64>
+// PACKED: comb.or [[S]], %c{{[0-9]+}}_i64{{.*}} : i64
 // STATS-LABEL: arc.model @Basic
 // STATS-DAG: [[N0:%.+]] = arc.alloc_state %arg0 {name = "act$n0$w{{[0-9]+}}"} : (!arc.storage) -> !arc.state<i64>
 // STATS-DAG: [[E:%.+]] = arc.alloc_state %arg0 {name = "act$e"} : (!arc.storage) -> !arc.state<i64>

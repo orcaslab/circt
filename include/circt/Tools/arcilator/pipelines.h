@@ -109,6 +109,10 @@ struct ArcStateLoweringOptions
       llvm::cl::desc("Flag in a state (mem$written) whether an evaluation "
                      "wrote a memory"),
       llvm::cl::init(false)};
+  Option<bool> activityPacked{
+      *this, "activity-packed",
+      llvm::cl::desc("Pack the activity flags 64 to a word"),
+      llvm::cl::init(false)};
   Option<bool> activitySplitBits{
       *this, "activity-split-bits",
       llvm::cl::desc("Clear an activity region that reads only some bits of "
