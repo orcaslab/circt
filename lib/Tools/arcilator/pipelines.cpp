@@ -157,6 +157,8 @@ void circt::populateArcStateAllocationPipeline(
   if (options.splitFuncsThreshold.getNumOccurrences()) {
     pm.addPass(arc::createSplitFuncs({options.splitFuncsThreshold}));
   }
+  if (options.muxToControlFlow > 0)
+    pm.addPass(arc::createMuxToControlFlow({options.muxToControlFlow}));
   pm.addPass(createCSEPass());
   pm.addPass(arc::createArcCanonicalizer());
 }

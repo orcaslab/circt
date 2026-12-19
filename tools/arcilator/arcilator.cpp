@@ -251,6 +251,12 @@ static llvm::cl::opt<unsigned> splitFuncsThreshold(
         "Split large MLIR functions that occur above the given size threshold"),
     llvm::cl::ValueOptional, llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<unsigned> muxToControlFlow(
+    "mux-to-control-flow",
+    llvm::cl::desc("Lower muxes whose arms' own cones cost at least this much "
+                   "(runtime cost estimate) to control flow (0: none)"),
+    llvm::cl::init(0), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> asyncResetsAsSync(
     "async-resets-as-sync",
     llvm::cl::desc("Treat asynchronous firreg resets as synchronous"),
@@ -491,6 +497,7 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
 
   ArcStateAllocationOptions allocationOpt;
   allocationOpt.splitFuncsThreshold = splitFuncsThreshold;
+  allocationOpt.muxToControlFlow = muxToControlFlow;
   allocationOpt.insertTraceTaps = traceTaps || hasTrace;
   populateArcStateAllocationPipeline(pm, allocationOpt);
 }

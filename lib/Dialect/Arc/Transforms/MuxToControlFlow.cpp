@@ -17,7 +17,10 @@
 #include "circt/Dialect/Arc/ArcPasses.h"
 #include "circt/Dialect/Comb/CombOps.h"
 #include "circt/Dialect/HW/HWOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "llvm/Support/Debug.h"
 
@@ -32,6 +35,7 @@ namespace arc {
 
 using namespace circt;
 using namespace arc;
+using namespace mlir;
 
 //===----------------------------------------------------------------------===//
 // MuxToControlFlow pass declarations
@@ -42,17 +46,8 @@ namespace {
 /// Convert muxes to if-statements.
 struct MuxToControlFlowPass
     : public arc::impl::MuxToControlFlowBase<MuxToControlFlowPass> {
-  MuxToControlFlowPass() = default;
-  MuxToControlFlowPass(const MuxToControlFlowPass &pass)
-      : MuxToControlFlowPass() {}
-
+  using MuxToControlFlowBase::MuxToControlFlowBase;
   void runOnOperation() override;
-
-  Statistic numMuxesConverted{
-      this, "num-muxes-converted",
-      "Number of muxes that were converted to if-statements"};
-  Statistic numMuxesRetained{this, "num-muxes-retained",
-                             "Number of muxes that were not converted"};
 };
 
 /// Abstract over muxes to easy addition of support for other operations.
@@ -74,11 +69,88 @@ struct BranchInfo {
 // Helpers
 //===----------------------------------------------------------------------===//
 
+/// The functions none of whose ops has a memory effect (an arc lowered to a
+/// function): a call of one may move into a branch.
+static thread_local DenseMap<Operation *, bool> *pureFns;
+static thread_local SymbolTableCollection *symbolTables;
+
+static bool isPureCall(func::CallOp call) {
+  auto fn = symbolTables->lookupNearestSymbolFrom<func::FuncOp>(
+      call, call.getCalleeAttr());
+  if (!fn || fn.isExternal())
+    return false;
+  auto [it, inserted] = pureFns->try_emplace(fn, true);
+  if (!inserted)
+    return it->second;
+  bool pure = !fn.walk([&](Operation *op) {
+                   if (op == fn.getOperation() || isa<func::ReturnOp>(op))
+                     return WalkResult::advance();
+                   if (auto inner = dyn_cast<func::CallOp>(op))
+                     return isPureCall(inner) ? WalkResult::advance()
+                                              : WalkResult::interrupt();
+                   return isMemoryEffectFree(op) ? WalkResult::advance()
+                                                 : WalkResult::interrupt();
+                 }).wasInterrupted();
+  (*pureFns)[fn] = pure;
+  return pure;
+}
+
+/// Whether an op may move from where it is to the mux: it computes the same
+/// value there.
+static bool isMovable(Operation *op, Operation *mux) {
+  if (op->getNumRegions() != 0 || op->getBlock() != mux->getBlock())
+    return false;
+  if (isMemoryEffectFree(op))
+    return true;
+  if (auto call = dyn_cast<func::CallOp>(op))
+    return isPureCall(call);
+  auto read = dyn_cast<StateReadOp>(op);
+  if (!read)
+    return false;
+  // a state read: nothing between it and the mux may write the state
+  auto offsetOf = [](Value state) -> std::optional<uint32_t> {
+    if (auto get = state.getDefiningOp<StorageGetOp>())
+      return get.getOffset();
+    return std::nullopt;
+  };
+  auto offset = offsetOf(read.getState());
+  for (Operation *it = op->getNextNode(); it && it != mux;
+       it = it->getNextNode()) {
+    if (isMemoryEffectFree(it) || isa<StateReadOp, MemoryReadOp>(it))
+      continue;
+    if (auto call = dyn_cast<func::CallOp>(it); call && isPureCall(call))
+      continue;
+    bool conflict = it->walk([&](Operation *inner) {
+                          if (auto write = dyn_cast<StateWriteOp>(inner)) {
+                            auto o = offsetOf(write.getState());
+                            if (write.getState() == read.getState() ||
+                                !o || !offset || *o == *offset)
+                              return WalkResult::interrupt();
+                            return WalkResult::advance();
+                          }
+                          if (inner == it && it->getNumRegions() != 0)
+                            return WalkResult::advance();
+                          if (isMemoryEffectFree(inner) ||
+                              isa<StateReadOp, MemoryReadOp>(inner))
+                            return WalkResult::advance();
+                          if (auto c = dyn_cast<func::CallOp>(inner);
+                              c && isPureCall(c))
+                            return WalkResult::advance();
+                          return WalkResult::interrupt();
+                        }).wasInterrupted();
+    if (conflict)
+      return false;
+  }
+  return true;
+}
+
 /// Check whether @param curr is valid to be moved into the if-branch, which is
 /// the stopping condition of the BFS traversal.
 static bool isValidToProceedTraversal(Operation *mux, Operation *curr,
                                       Value useValue,
                                       SmallPtrSetImpl<Operation *> &visited) {
+  if (!isMovable(curr, mux))
+    return false;
   for (auto res : curr->getResults()) {
     for (auto *user : res.getUsers()) {
       // The use-sites of all results have to be within the same branch, thus
@@ -256,7 +328,8 @@ static BranchInfo getConversionInfo(Operation *op) {
 /// TODO: improve and fine-tune this
 static bool isBeneficialToConvert(Operation *op,
                                   const SmallPtrSetImpl<Operation *> &thenOps,
-                                  const SmallPtrSetImpl<Operation *> &elseOps) {
+                                  const SmallPtrSetImpl<Operation *> &elseOps,
+                                  uint32_t threshold) {
   const uint32_t thenCost = getCostEstimate(thenOps);
   const uint32_t elseCost = getCostEstimate(elseOps);
 
@@ -272,14 +345,11 @@ static bool isBeneficialToConvert(Operation *op,
         ifBranchOps.insert(&nestedOp);
     }
 
-    if (getCostEstimate(ifBranchOps) < 100)
+    if (getCostEstimate(ifBranchOps) < threshold)
       return false;
   }
 
-  // return thenCost + elseCost >= 100 && (thenCost == 0 || elseCost == 0);
-  return (thenCost >= 100 || thenCost == 0) &&
-         (elseCost >= 100 || elseCost == 0) &&
-         std::abs((int)thenCost - (int)elseCost) >= 100;
+  return std::max(thenCost, elseCost) >= threshold;
 }
 
 //===----------------------------------------------------------------------===//
@@ -288,8 +358,12 @@ static bool isBeneficialToConvert(Operation *op,
 
 // FIXME: Assumes that the regions in which muxes exist are topologically
 // ordered.
-// FIXME: does not consider side-effects
+// Only ops that may move to the mux join a cone (isMovable).
 void MuxToControlFlowPass::runOnOperation() {
+  DenseMap<Operation *, bool> pure;
+  SymbolTableCollection tables;
+  pureFns = &pure;
+  symbolTables = &tables;
   // Collect all operations that support the conversion to scf.if operations.
   // Use 'walk' instead of 'getOps' as we also want to visit nested regions.
   // We need to collect them because moving ops while iterating over them
@@ -324,11 +398,13 @@ void MuxToControlFlowPass::runOnOperation() {
 
     // Apply a cost measure to the operations in the branches and only convert
     // when a performance increase can be expected.
-    if (isBeneficialToConvert(op, thenOps, elseOps)) {
+    if (isBeneficialToConvert(op, thenOps, elseOps, threshold)) {
       doConversion(op, info, thenOps, elseOps);
       ++numMuxesConverted;
     } else {
       ++numMuxesRetained;
     }
   }
+  pureFns = nullptr;
+  symbolTables = nullptr;
 }

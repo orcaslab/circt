@@ -144,6 +144,11 @@ struct ArcStateAllocationOptions
       llvm::cl::desc("Split large MLIR functions that occur above the given "
                      "size threshold"),
       llvm::cl::ValueOptional};
+  Option<unsigned> muxToControlFlow{
+      *this, "mux-to-control-flow",
+      llvm::cl::desc("Lower muxes whose arms' own cones cost at least this "
+                     "much to control flow (0: none)"),
+      llvm::cl::init(0)};
   Option<bool> insertTraceTaps{
       *this, "trace-taps",
       llvm::cl::desc("Insert trace instrumentation for observed values"),

@@ -509,7 +509,26 @@ def MergeTaps : Pass<"arc-merge-taps", "hw::HWModuleOp"> {
 
 def MuxToControlFlow : Pass<"arc-mux-to-control-flow", "mlir::ModuleOp"> {
   let summary = "Convert muxes with large independent fan-ins to if-statements";
+  let description = [{
+    A mux whose arms have cones of logic that only that arm uses (its
+    fan-in, stopping at values used elsewhere) becomes an `scf.if` holding
+    each arm's cone, when the costlier cone costs at least `threshold`
+    (runtime cost estimate): only the taken arm's cone is computed. Smaller muxes stay selects. An op joins a cone only if moving
+    it to the mux is safe: free of memory effects, a call of a function that
+    is, or a state read that no write to the same state (or other side
+    effect) separates from the mux.
+  }];
   let dependentDialects = ["mlir::scf::SCFDialect"];
+  let options = [
+    Option<"threshold", "threshold", "unsigned", "100",
+      "Cost of an arm's cone for the conversion">
+  ];
+  let statistics = [
+    Statistic<"numMuxesConverted", "num-muxes-converted",
+      "Number of muxes that were converted to if-statements">,
+    Statistic<"numMuxesRetained", "num-muxes-retained",
+      "Number of muxes that were not converted">,
+  ];
 }
 
 def SimplifyVariadicOps : Pass<"arc-simplify-variadic-ops", "mlir::ModuleOp"> {
