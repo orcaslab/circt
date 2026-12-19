@@ -9,6 +9,7 @@ add_circt_dialect_library(CIRCTArcTransforms
   GenerateDriver.cpp
   InferContext.cpp
   InferMemories.cpp
+  InferRegisterArrays.cpp
   InferStateProperties.cpp
   InlineArcs.cpp
   InsertRuntime.cpp

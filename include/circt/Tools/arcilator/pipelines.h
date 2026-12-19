@@ -46,6 +46,12 @@ struct ArcPreprocessingOptions
       *this, "async-resets-as-sync",
       llvm::cl::desc("Treat asynchronous firreg resets as synchronous"),
       llvm::cl::init(false)};
+
+  Option<unsigned> registerArrays{
+      *this, "register-arrays",
+      llvm::cl::desc("Convert groups of at least N registers written through "
+                     "a decoded index to memories (0: off)"),
+      llvm::cl::init(0)};
 };
 void populateArcPreprocessingPipeline(
     mlir::OpPassManager &pm, const ArcPreprocessingOptions &options = {});

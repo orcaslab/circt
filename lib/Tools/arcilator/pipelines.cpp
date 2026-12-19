@@ -36,6 +36,11 @@ void circt::populateArcPreprocessingPipeline(
   pm.addPass(arc::createResolveXMRRef());
   pm.addPass(om::createStripOMPass());
   pm.addPass(emit::createStripEmitPass());
+  if (options.registerArrays > 0) {
+    arc::InferRegisterArraysOptions opts;
+    opts.minRows = options.registerArrays;
+    pm.addPass(arc::createInferRegisterArrays(opts));
+  }
   pm.addPass(createLowerFirMemPass());
   pm.addPass(createLowerVerifSimulationsPass());
   {

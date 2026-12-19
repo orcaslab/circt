@@ -262,6 +262,12 @@ static llvm::cl::opt<bool> asyncResetsAsSync(
     llvm::cl::desc("Treat asynchronous firreg resets as synchronous"),
     llvm::cl::init(false), llvm::cl::cat(mainCategory));
 
+static llvm::cl::opt<unsigned> registerArrays(
+    "register-arrays",
+    llvm::cl::desc("Convert groups of at least N registers written through a "
+                   "decoded index to memories (0: off)"),
+    llvm::cl::init(0), llvm::cl::cat(mainCategory));
+
 static llvm::cl::opt<bool> traceTaps(
     "trace-taps",
     llvm::cl::desc("Insert trace instrumentation for observed values"),
@@ -452,6 +458,7 @@ static void populateHwModuleToArcPipeline(PassManager &pm) {
   preprocessingOpt.observeNamedValues = observeNamedValues || hasTrace;
   preprocessingOpt.observeMemories = observeMemories;
   preprocessingOpt.asyncResetsAsSync = asyncResetsAsSync;
+  preprocessingOpt.registerArrays = registerArrays;
   populateArcPreprocessingPipeline(pm, preprocessingOpt);
 
   // Restructure the input from a `hw.module` hierarchy to a collection of arcs.

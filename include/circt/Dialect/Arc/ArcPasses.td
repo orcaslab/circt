@@ -116,6 +116,42 @@ def InferMemories : Pass<"arc-infer-memories", "mlir::ModuleOp"> {
   ];
 }
 
+def InferRegisterArrays : Pass<"arc-infer-register-arrays",
+                                "mlir::ModuleOp"> {
+  let summary = "Convert registers written through a decoded index to memories";
+  let description = [{
+    Finds groups of registers (`seq.firreg`, `seq.compreg`) in a `hw.module`
+    whose next states have one structure, apart from decoders `icmp eq X, k`
+    with one constant k per register (k = 0..N-1) and the register's own
+    value, and that change only when an index selects them. Each group becomes
+    a `seq.firmem` of N words, read with latency 0 and written with latency 1,
+    with one write port per decoded signal X; ports that write the same word
+    write the same value, so the registers' write priority is kept. A mux tree
+    selecting the words by the bits of an index becomes a read port at that
+    index; other uses read at constant addresses. Registers with a reset, a
+    preset or initial value or an inner symbol are not converted.
+  }];
+  let dependentDialects = [
+    "comb::CombDialect", "hw::HWDialect", "seq::SeqDialect"
+  ];
+  let options = [
+    Option<"minRows", "min-rows", "unsigned", "4",
+      "Fewest words a group must have to become a memory">,
+    Option<"depth", "depth", "unsigned", "4",
+      "Levels of shared logic outside a register's own cone compared between "
+      "the words of a group">,
+  ];
+  let statistics = [
+    Statistic<"numFields", "fields", "Register groups converted to memories">,
+    Statistic<"numRegisters", "registers", "Registers converted">,
+    Statistic<"numWritePorts", "write-ports", "Write ports created">,
+    Statistic<"numReadTrees", "read-trees",
+      "Mux trees replaced by indexed reads">,
+    Statistic<"numDeclined", "declined",
+      "Groups with matching structure not converted">,
+  ];
+}
+
 def InlineArcs : Pass<"arc-inline" , "mlir::ModuleOp"> {
   let summary = "Inline very small arcs";
   let statistics = [
