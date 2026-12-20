@@ -14,6 +14,13 @@ add_circt_tool(circt-opt
 
 llvm_update_compile_flags(circt-opt)
 
+# circt-opt.cpp includes mlir/Conversion/Passes.h, which reaches the generated
+# pass headers of every MLIR dialect, not only of the libraries circt-opt
+# links. When MLIR is built in the same tree, generate them first.
+if(TARGET mlir-headers)
+  add_dependencies(circt-opt mlir-headers)
+endif()
+
 target_link_libraries(circt-opt
   PRIVATE
   ${dialect_libs}
