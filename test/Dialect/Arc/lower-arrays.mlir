@@ -201,3 +201,23 @@ func.func @test_execute(%a: !hw.array<2xi32>, %i: i1) -> i32 {
   }
   return %0 : i32
 }
+
+// A call's sret buffer is its operand at the index of the result among the
+// array results only: the array result #1 of a call with a scalar result #0
+// takes operand #0 (the call has no other operand to take).
+// CHECK-LABEL: func.func @mixed_result
+// CHECK-SAME: (%arg0: !arc.arrayref<2xi32>) -> (i32, !arc.arrayref<2xi32>)
+func.func @mixed_result() -> (i32, !hw.array<2xi32>) {
+  %c = hw.constant 0 : i32
+  %x = hw.aggregate_constant [0 : i32, 1 : i32] : !hw.array<2xi32>
+  return %c, %x : i32, !hw.array<2xi32>
+}
+
+// CHECK-LABEL: func.func @test_func_call_mixed
+// CHECK-SAME: (%[[ARG0:.*]]: !arc.arrayref<2xi32>) -> !arc.arrayref<2xi32>
+// CHECK-NEXT: %[[CALL:.*]]:2 = call @mixed_result(%[[ARG0]]) : (!arc.arrayref<2xi32>) -> (i32, !arc.arrayref<2xi32>)
+// CHECK-NEXT: return %[[CALL]]#1 : !arc.arrayref<2xi32>
+func.func @test_func_call_mixed() -> !hw.array<2xi32> {
+  %0:2 = func.call @mixed_result() : () -> (i32, !hw.array<2xi32>)
+  return %0#1 : !hw.array<2xi32>
+}

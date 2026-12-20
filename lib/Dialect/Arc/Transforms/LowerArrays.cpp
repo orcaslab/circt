@@ -404,9 +404,17 @@ struct OptimizeReturnOfAlloc : public OpRewritePattern<func::ReturnOp> {
                   [&](auto inject) { return inject.getInput(); })
               .Case<ArrayRefFromArrayOp>(
                   [&](auto fromArray) { return fromArray.getInput(); })
-              .Case<func::CallOp>([&](auto call) {
+              .Case<func::CallOp>([&](auto call) -> Value {
+                // The call's sret buffers are its first operands, one per
+                // array reference result, in the order of those results
+                // (other results take none).
                 OpResult result = cast<OpResult>(value);
-                return call.getOperand(result.getResultNumber());
+                unsigned sret = llvm::count_if(
+                    call->getResults().take_front(result.getResultNumber()),
+                    [](Value v) { return isa<ArrayRefType>(v.getType()); });
+                if (sret >= call->getNumOperands())
+                  return nullptr;
+                return call.getOperand(sret);
               })
               .Default([&](Operation *) { return nullptr; });
     }
