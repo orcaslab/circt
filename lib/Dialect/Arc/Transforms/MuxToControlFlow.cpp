@@ -146,8 +146,8 @@ static bool isMovable(Operation *op, Operation *mux) {
 
 /// Check whether @param curr is valid to be moved into the if-branch, which is
 /// the stopping condition of the BFS traversal.
-static bool isValidToProceedTraversal(Operation *mux, Operation *curr,
-                                      Value useValue,
+static bool isValidToProceedTraversal(Operation *mux, const BranchInfo &info,
+                                      Operation *curr, Value useValue,
                                       SmallPtrSetImpl<Operation *> &visited) {
   if (!isMovable(curr, mux))
     return false;
@@ -160,8 +160,12 @@ static bool isValidToProceedTraversal(Operation *mux, Operation *curr,
         return false;
 
       // The second part of the special case mentioned above (because otherwise
-      // we would also include the first operation of the other branch).
-      if (user == mux && res != useValue)
+      // we would also include the first operation of the other branch). The
+      // mux may use the value as this arm only: a value that is also its
+      // condition or its other arm is needed outside the branch.
+      if (user == mux && (res != useValue || res == info.condition ||
+                          (useValue == info.trueValue ? info.falseValue
+                                                      : info.trueValue) == res))
         return false;
 
       if (user->getBlock() != curr->getBlock())
@@ -174,7 +178,8 @@ static bool isValidToProceedTraversal(Operation *mux, Operation *curr,
 
 /// Compute the set of operations that would only be used in the branch
 /// represented by @param useValue.
-static void computeFanIn(Operation *mux, Value useValue,
+static void computeFanIn(Operation *mux, const BranchInfo &info,
+                         Value useValue,
                          SmallPtrSetImpl<Operation *> &visited) {
   auto *op = useValue.getDefiningOp();
   if (!op)
@@ -189,7 +194,7 @@ static void computeFanIn(Operation *mux, Value useValue,
     if (visited.contains(curr))
       continue;
 
-    if (!isValidToProceedTraversal(mux, curr, useValue, visited))
+    if (!isValidToProceedTraversal(mux, info, curr, useValue, visited))
       continue;
 
     visited.insert(curr);
@@ -393,8 +398,8 @@ void MuxToControlFlowPass::runOnOperation() {
     // decide whether the operation should be converted.
     // Stop at the first value that's also used outside of the branch.
     llvm::SmallPtrSet<Operation *, 32> thenOps, elseOps;
-    computeFanIn(op, info.trueValue, thenOps);
-    computeFanIn(op, info.falseValue, elseOps);
+    computeFanIn(op, info, info.trueValue, thenOps);
+    computeFanIn(op, info, info.falseValue, elseOps);
 
     // Apply a cost measure to the operations in the branches and only convert
     // when a performance increase can be expected.
