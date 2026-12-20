@@ -339,3 +339,58 @@ hw.module @DynamicFieldOfObservedSignal(in %u: !hw.array<2xi42>, in %i: i1, in %
   }
   hw.output %2 : i42
 }
+
+// A value whose parts the process waits on cover all of it is observed: any
+// change of the value is a change of a part.
+// CHECK-LABEL: @ObservedPartsCoverValue
+hw.module @ObservedPartsCoverValue(in %c: i1, in %a: i32, in %b: i32, out z: i3) {
+  %0 = comb.mux %c, %a, %b : i32
+  %lo = comb.extract %0 from 0 : (i32) -> i16
+  %hi = comb.extract %0 from 16 : (i32) -> i16
+  // CHECK-NOT: llhd.process
+  // CHECK: llhd.combinational -> i3
+  %1 = llhd.process -> i3 {
+    cf.br ^bb1
+  ^bb1:
+    %2 = comb.extract %0 from 13 : (i32) -> i3
+    llhd.wait yield (%2 : i3), (%lo, %hi : i16, i16), ^bb1
+  }
+  hw.output %1 : i3
+}
+
+// The same with an array's elements and a struct's fields.
+// CHECK-LABEL: @ObservedElementsAndFieldsCoverValue
+hw.module @ObservedElementsAndFieldsCoverValue(in %c: i1, in %a: !hw.array<2xi8>, in %b: !hw.array<2xi8>, in %s: !hw.struct<x: i8, y: i4>, in %t: !hw.struct<x: i8, y: i4>, out z: !hw.array<2xi8>, out w: !hw.struct<x: i8, y: i4>) {
+  %false = hw.constant false
+  %true = hw.constant true
+  %0 = comb.mux %c, %a, %b : !hw.array<2xi8>
+  %e0 = hw.array_get %0[%false] : !hw.array<2xi8>, i1
+  %e1 = hw.array_get %0[%true] : !hw.array<2xi8>, i1
+  %1 = comb.mux %c, %s, %t : !hw.struct<x: i8, y: i4>
+  %fx = hw.struct_extract %1["x"] : !hw.struct<x: i8, y: i4>
+  %fy = hw.struct_extract %1["y"] : !hw.struct<x: i8, y: i4>
+  // CHECK-NOT: llhd.process
+  // CHECK: llhd.combinational -> !hw.array<2xi8>, !hw.struct<x: i8, y: i4>
+  %2:2 = llhd.process -> !hw.array<2xi8>, !hw.struct<x: i8, y: i4> {
+    cf.br ^bb1
+  ^bb1:
+    llhd.wait yield (%0, %1 : !hw.array<2xi8>, !hw.struct<x: i8, y: i4>), (%e0, %e1, %fx, %fy : i8, i8, i8, i4), ^bb1
+  }
+  hw.output %2#0, %2#1 : !hw.array<2xi8>, !hw.struct<x: i8, y: i4>
+}
+
+// Parts that leave a bit unobserved do not: the process stays.
+// CHECK-LABEL: @ObservedPartsLeaveABit
+hw.module @ObservedPartsLeaveABit(in %c: i1, in %a: i32, in %b: i32, out z: i3) {
+  %0 = comb.mux %c, %a, %b : i32
+  %lo = comb.extract %0 from 0 : (i32) -> i16
+  %hi = comb.extract %0 from 17 : (i32) -> i15
+  // CHECK: llhd.process
+  %1 = llhd.process -> i3 {
+    cf.br ^bb1
+  ^bb1:
+    %2 = comb.extract %0 from 13 : (i32) -> i3
+    llhd.wait yield (%2 : i3), (%lo, %hi : i16, i15), ^bb1
+  }
+  hw.output %1 : i3
+}

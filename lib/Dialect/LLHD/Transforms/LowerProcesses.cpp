@@ -13,6 +13,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
 
@@ -189,6 +190,43 @@ bool Lowering::matchControlFlow() {
   return true;
 }
 
+/// Whether observed parts of a value cover all of it: its bits through
+/// `comb.extract`, its elements through `hw.array_get` at constant indices, or
+/// its fields through `hw.struct_extract`. Any change of such a value changes
+/// one of its observed parts, so the value is observed too.
+static bool isCoveredByObservedParts(Value whole,
+                                     const SmallDenseSet<Value> &observed) {
+  auto observedUsers = [&](auto opType, auto mark) {
+    using OpTy = decltype(opType);
+    for (auto *user : whole.getUsers())
+      if (auto op = dyn_cast<OpTy>(user))
+        if (op->getOperand(0) == whole && observed.contains(op.getResult()))
+          mark(op);
+  };
+  llvm::BitVector covered;
+  if (auto type = dyn_cast<IntegerType>(whole.getType())) {
+    covered.resize(type.getWidth());
+    observedUsers(comb::ExtractOp(), [&](comb::ExtractOp op) {
+      covered.set(op.getLowBit(),
+                  op.getLowBit() + op.getType().getIntOrFloatBitWidth());
+    });
+  } else if (auto type = dyn_cast<hw::ArrayType>(whole.getType())) {
+    covered.resize(type.getNumElements());
+    observedUsers(hw::ArrayGetOp(), [&](hw::ArrayGetOp op) {
+      APInt index;
+      if (matchPattern(op.getIndex(), m_ConstantInt(&index)) &&
+          index.ult(covered.size()))
+        covered.set(index.getZExtValue());
+    });
+  } else if (auto type = dyn_cast<hw::StructType>(whole.getType())) {
+    covered.resize(type.getElements().size());
+    observedUsers(hw::StructExtractOp(), [&](hw::StructExtractOp op) {
+      covered.set(op.getFieldIndex());
+    });
+  }
+  return !covered.empty() && covered.all();
+}
+
 /// Mark values the process observes that are defined outside the process.
 void Lowering::markObservedValues() {
   SmallVector<Value> worklist;
@@ -225,6 +263,15 @@ void Lowering::markObservedValues() {
     auto *op = value.getDefiningOp();
     if (!op)
       continue;
+
+    // A value whose parts are all observed (`x[15:0]` and `x[31:16]` of `x`)
+    // is observed as a whole.
+    if (isa<comb::ExtractOp, hw::ArrayGetOp, hw::StructExtractOp>(op)) {
+      auto whole = op->getOperand(0);
+      if (!observedValues.contains(whole) &&
+          isCoveredByObservedParts(whole, observedValues))
+        markObserved(whole);
+    }
 
     // Look through probe ops to mark the probe signal as well, just in case
     // there may be multiple probes of the same signal.
