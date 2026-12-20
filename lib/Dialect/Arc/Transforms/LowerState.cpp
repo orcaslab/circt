@@ -126,6 +126,9 @@ struct OpLowering {
   Value lowerValue(seq::FromImmutableOp op, OpResult result, Phase phase);
   Value lowerValue(llhd::SignalOp op, OpResult result, Phase phase);
   Value lowerValue(llhd::ProbeOp op, OpResult result, Phase phase);
+  std::optional<SmallVector<llhd::AssignOp>> getOldPhaseAssigns(Value ref);
+  Value lowerOldProbe(llhd::ProbeOp op, OpResult result,
+                      ArrayRef<llhd::AssignOp> assigns);
 
   void addPending(Value value, Phase phase);
   void addPending(Operation *op, Phase phase);
@@ -1674,8 +1677,18 @@ Value OpLowering::lowerValue(llhd::SignalOp op, OpResult result, Phase phase) {
 
 /// Handle probes of a signal as reads of its storage. All non-probe users of
 /// the signal are marked as to be lowered first.
+///
+/// The old value of a probe (the input of a state, sampled before the clock
+/// edge) is the signal's value before this evaluation writes it: its storage
+/// with the signal's assigns applied over their old values, computed here
+/// without writing the storage. Lowering the assigns themselves first would
+/// write the signal's new value before the state samples it, and makes a
+/// state that feeds the assigned values a false combinational loop.
 Value OpLowering::lowerValue(llhd::ProbeOp op, OpResult result, Phase phase) {
   auto ref = op.getSignal();
+  if (phase == Phase::Old)
+    if (auto assigns = getOldPhaseAssigns(ref))
+      return lowerOldProbe(op, result, *assigns);
   auto state = lowerValue(ref, phase);
   if (initial) {
     // Mark the ops containing non-probe users of the signal as pending.
@@ -1691,6 +1704,76 @@ Value OpLowering::lowerValue(llhd::ProbeOp op, OpResult result, Phase phase) {
   if (!state)
     return {};
   return StateReadOp::create(module.getBuilder(phase), result.getLoc(), state);
+}
+
+/// The assigns of a signal in their order in its block, if every user of the
+/// signal other than its probes is an assign in the signal's block.
+std::optional<SmallVector<llhd::AssignOp>>
+OpLowering::getOldPhaseAssigns(Value ref) {
+  SmallVector<llhd::AssignOp> assigns;
+  auto *block = ref.getParentBlock();
+  for (auto *user : ref.getUsers()) {
+    if (isa<llhd::ProbeOp>(user))
+      continue;
+    auto assign = dyn_cast<llhd::AssignOp>(user);
+    if (!assign || assign->getBlock() != block || assign.getValue() == ref ||
+        assign.getEnable() == ref)
+      return std::nullopt;
+    assigns.push_back(assign);
+  }
+  llvm::sort(assigns, [](auto a, auto b) {
+    return a->isBeforeInBlock(b.getOperation());
+  });
+  return assigns;
+}
+
+/// The old value of a probe: the signal's storage, as the previous evaluation
+/// left it, updated by its assigns over their old values (see above).
+Value OpLowering::lowerOldProbe(llhd::ProbeOp op, OpResult result,
+                                ArrayRef<llhd::AssignOp> assigns) {
+  // Only an assign with an enable keeps the stored value: the storage matters
+  // unless the last assign has none.
+  bool needsStorage =
+      assigns.empty() || llhd::AssignOp(assigns.back()).getEnable();
+  Value state;
+  if (needsStorage)
+    state = lowerValue(op.getSignal(), Phase::Old);
+  SmallVector<std::pair<Value, Value>> updates;
+  for (auto assign : assigns) {
+    Value value = lowerValue(assign.getValue(), Phase::Old);
+    Value enable;
+    if (assign.getEnable())
+      enable = lowerValue(assign.getEnable(), Phase::Old);
+    updates.push_back({value, enable});
+  }
+  if (initial)
+    return {};
+  if (needsStorage && !state)
+    return {};
+  for (auto [assign, update] : llvm::zip(assigns, updates))
+    if (!update.first || (llhd::AssignOp(assign).getEnable() && !update.second))
+      return {};
+
+  // The storage holds the old value only as long as no assign has written the
+  // new one.
+  if (needsStorage)
+    for (auto assign : assigns)
+      if (module.loweredOps.contains({assign, Phase::New})) {
+        op.emitOpError("old value needed after the signal's new value was "
+                       "written");
+        return {};
+      }
+
+  auto &builder = module.getBuilder(Phase::Old);
+  auto loc = result.getLoc();
+  Value value;
+  if (needsStorage)
+    value = StateReadOp::create(builder, loc, state);
+  for (auto [assigned, enable] : updates)
+    value = enable ? comb::MuxOp::create(builder, loc, enable, assigned, value)
+                         .getResult()
+                   : assigned;
+  return value;
 }
 
 // NOLINTEND(misc-no-recursion)

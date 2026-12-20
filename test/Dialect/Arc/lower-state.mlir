@@ -989,3 +989,58 @@ hw.module @SignalComputedInit(out o : i8) {
   // CHECK:      [[X:%.+]] = arc.state_read [[S]]
   // CHECK-NEXT: arc.state_write %out_o = [[X]]
 }
+
+// A state samples the old value of a probe: the signal's assigns applied over
+// their old values to the signal's storage, before the clock edge writes the
+// state. The assigned value reads the state: not a combinational loop.
+// CHECK-LABEL: arc.model @StateSamplesProbe
+hw.module @StateSamplesProbe(in %clk : !seq.clock, in %a : i42, in %en : i1, out o : i42) {
+  %c0 = hw.constant 0 : i42
+  %s = llhd.sig %c0 : <i42>
+  %x = llhd.prb %s : i42
+  %r = arc.state @IdI42Arc(%x) clock %clk latency 1 : (i42) -> i42
+  %v = comb.add %r, %a : i42
+  llhd.assign %s, %v if %en : i42
+  hw.output %r : i42
+  // CHECK:      [[S:%.+]] = arc.alloc_state %arg0 {name = "s"}
+  // CHECK:      [[R:%.+]] = arc.alloc_state %arg0 :
+  // CHECK:      [[ROLD:%.+]] = arc.state_read [[R]]
+  // CHECK-NEXT: [[A:%.+]] = arc.state_read %in_a
+  // CHECK-NEXT: [[VOLD:%.+]] = comb.add [[ROLD]], [[A]]
+  // CHECK:      scf.if
+  // CHECK-NEXT:   [[EN:%.+]] = arc.state_read %in_en
+  // CHECK-NEXT:   [[SOLD:%.+]] = arc.state_read [[S]]
+  // CHECK-NEXT:   [[XOLD:%.+]] = comb.mux [[EN]], [[VOLD]], [[SOLD]]
+  // CHECK-NEXT:   [[NEXT:%.+]] = arc.call @IdI42Arc([[XOLD]])
+  // CHECK-NEXT:   arc.state_write [[R]] = [[NEXT]]
+  // CHECK-NEXT: }
+  // CHECK-NEXT: [[RNEW:%.+]] = arc.state_read [[R]]
+  // CHECK-NEXT: [[A2:%.+]] = arc.state_read %in_a
+  // CHECK-NEXT: [[VNEW:%.+]] = comb.add [[RNEW]], [[A2]]
+  // CHECK-NEXT: [[EN2:%.+]] = arc.state_read %in_en
+  // CHECK-NEXT: scf.if [[EN2]] {
+  // CHECK-NEXT:   arc.state_write [[S]] = [[VNEW]]
+  // CHECK-NEXT: }
+}
+
+// With an assign without an enable last, the old value is the assigned one.
+// CHECK-LABEL: arc.model @StateSamplesUnconditionalProbe
+hw.module @StateSamplesUnconditionalProbe(in %clk : !seq.clock, in %a : i42, out o : i42) {
+  %c0 = hw.constant 0 : i42
+  %s = llhd.sig %c0 : <i42>
+  %x = llhd.prb %s : i42
+  %r = arc.state @IdI42Arc(%x) clock %clk latency 1 : (i42) -> i42
+  %v = comb.add %r, %a : i42
+  llhd.assign %s, %v : i42
+  hw.output %r : i42
+  // CHECK:      [[S:%.+]] = arc.alloc_state %arg0 {name = "s"}
+  // CHECK:      [[R:%.+]] = arc.alloc_state %arg0 :
+  // CHECK:      [[ROLD:%.+]] = arc.state_read [[R]]
+  // CHECK-NEXT: [[A:%.+]] = arc.state_read %in_a
+  // CHECK-NEXT: [[VOLD:%.+]] = comb.add [[ROLD]], [[A]]
+  // CHECK:      scf.if
+  // CHECK-NEXT:   [[NEXT:%.+]] = arc.call @IdI42Arc([[VOLD]])
+  // CHECK-NEXT:   arc.state_write [[R]] = [[NEXT]]
+  // CHECK-NEXT: }
+  // CHECK:      arc.state_write [[S]] =
+}
