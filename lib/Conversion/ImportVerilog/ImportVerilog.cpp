@@ -380,11 +380,97 @@ LogicalResult ImportDriver::preprocessVerilog(llvm::raw_ostream &os) {
   auto preprocessAndPrint = [&](slang::parsing::Preprocessor &preprocessor) {
     slang::syntax::SyntaxPrinter output;
     output.setIncludeComments(false);
-    while (true) {
-      slang::parsing::Token token = preprocessor.next();
-      output.print(token);
-      if (token.kind == slang::parsing::TokenKind::EndOfFile)
-        break;
+    std::string text;
+    if (!options.lineDirectives) {
+      while (true) {
+        slang::parsing::Token token = preprocessor.next();
+        output.print(token);
+        if (token.kind == slang::parsing::TokenKind::EndOfFile)
+          break;
+      }
+    } else {
+      // Each token on its source line: the line a macro is used on for the
+      // tokens of its expansion, the including file's lines around an
+      // included file's. Between tokens, newlines are added or folded into
+      // spaces where that keeps the output in step with the sources, and a
+      // `line directive is written where it does not (another file, a line
+      // before the current one, a long gap).
+      auto &sm = driver.sourceManager;
+      std::string_view file;
+      size_t line = 0;          // the source line of the output's last line
+      bool lineStart = true;    // no token on the output's last line yet
+      bool mapped = false;      // a `line directive has been written
+      std::string pending;      // trivia for the next token
+      while (true) {
+        slang::parsing::Token token = preprocessor.next();
+        slang::syntax::SyntaxPrinter one;
+        one.setIncludeComments(false);
+        one.print(token);
+        std::string tok = one.str();
+        std::string_view raw = token.rawText();
+        size_t split = tok.size() >= raw.size() &&
+                               std::string_view(tok).ends_with(raw)
+                           ? tok.size() - raw.size()
+                           : tok.size();
+        // (A token without text, as a macro's empty expansion leaves: its
+        // trivia goes with the next token's.)
+        std::string trivia = pending + tok.substr(0, split);
+        pending.clear();
+        if (token.kind == slang::parsing::TokenKind::EndOfFile) {
+          text += trivia;
+          break;
+        }
+        if (raw.empty()) {
+          pending = std::move(trivia);
+          continue;
+        }
+        auto loc = sm.getFullyExpandedLoc(token.location());
+        std::string_view tfile = sm.getFileName(loc);
+        size_t tline = sm.getLineNumber(loc);
+        size_t newlines = llvm::count(trivia, '\n');
+        bool blank = llvm::all_of(trivia, [](char c) {
+          return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+        });
+        if (mapped && tfile == file && newlines && tline >= line &&
+            line + newlines > tline && blank) {
+          // Fold the newlines past the token's line into spaces.
+          size_t keep = tline - line;
+          for (char &c : trivia) {
+            if (c != '\n')
+              continue;
+            if (keep)
+              --keep;
+            else
+              c = ' ';
+          }
+          newlines = tline - line;
+        }
+        text += trivia;
+        line += newlines;
+        if (newlines)
+          lineStart = true;
+        if (!mapped || tfile != file || tline != line) {
+          if (mapped && tfile == file && tline > line && tline - line <= 8) {
+            text.append(tline - line, '\n');
+          } else {
+            if (!lineStart && !text.empty())
+              text += '\n';
+            text += "`line " + std::to_string(tline) + " \"";
+            for (char c : tfile) {
+              if (c == '"' || c == '\\')
+                text += '\\';
+              text += c;
+            }
+            text += "\" 0\n";
+            mapped = true;
+            file = tfile;
+          }
+          line = tline;
+        }
+        text += raw;
+        line += llvm::count(raw, '\n');
+        lineStart = false;
+      }
     }
 
     for (auto &diag : preprocessor.getDiagnostics()) {
@@ -393,7 +479,7 @@ LogicalResult ImportDriver::preprocessVerilog(llvm::raw_ostream &os) {
         return failure();
       }
     }
-    os << output.str();
+    os << (options.lineDirectives ? text : output.str());
     return success();
   };
 

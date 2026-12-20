@@ -160,6 +160,11 @@ struct ImportVerilogOptions {
   /// current working directory. Otherwise, leave them unchanged.
   bool makeLocationPathsProximate = true;
 
+  /// If true, the preprocessor's output (`preprocessVerilog`) has `line
+  /// directives where needed so that each token keeps its source file and
+  /// line: a later import of the output locates its ops in the sources.
+  bool lineDirectives = false;
+
   //===--------------------------------------------------------------------===//
   // File lists
   //===--------------------------------------------------------------------===//
